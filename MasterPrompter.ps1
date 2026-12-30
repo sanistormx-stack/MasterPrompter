@@ -1,0 +1,2964 @@
+﻿# Master Prompter v3 - Release-ready intent-driven AI prompt composer for Windows
+# PowerShell 5.1 + WPF (zero external dependencies)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+# Ensure TLS 1.2 for HTTPS API calls on Windows PowerShell 5.1
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+Add-Type -AssemblyName PresentationFramework
+Add-Type -AssemblyName PresentationCore
+Add-Type -AssemblyName WindowsBase
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName System.Security
+
+# Single instance guard
+$script:Mutex = New-Object System.Threading.Mutex($false, 'Local\MasterPrompter_Composer_v3')
+if (-not $script:Mutex.WaitOne(0, $false)) {
+    [System.Windows.Forms.MessageBox]::Show(
+        'Master Prompter is already running (check your system tray or press Ctrl+Alt+P).',
+        'Master Prompter',
+        [System.Windows.Forms.MessageBoxButtons]::OK,
+        [System.Windows.Forms.MessageBoxIcon]::Information
+    ) | Out-Null
+    exit 0
+}
+
+# Minimal Win32 helper for global hotkey (pure C# 5 for PowerShell 5.1)
+$win32Code = @'
+using System;
+using System.Runtime.InteropServices;
+
+namespace MasterPrompterNative {
+    public static class Win32 {
+        public const uint MOD_ALT = 0x0001;
+        public const uint MOD_CONTROL = 0x0002;
+        public const uint MOD_NOREPEAT = 0x4000;
+        public const uint VK_P = 0x50;
+        public const int WM_HOTKEY = 0x0312;
+
+        [DllImport("user32.dll")]
+        public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+    }
+}
+'@
+
+if (-not ([System.Management.Automation.PSTypeName]'MasterPrompterNative.Win32').Type) {
+    Add-Type -TypeDefinition $win32Code -Language CSharp
+}
+
+# Paths (ps2exe-safe under Set-StrictMode -Version Latest)
+if ($MyInvocation.MyCommand -and $MyInvocation.MyCommand.PSObject.Properties['Path'] -and $MyInvocation.MyCommand.Path) {
+    $script:AppDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+} elseif ($PSScriptRoot) {
+    $script:AppDir = $PSScriptRoot
+} else {
+    $script:AppDir = Split-Path -Parent ([System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName)
+}
+$script:ConfigPath = Join-Path $script:AppDir 'config.json'
+$script:CategoriesPath = Join-Path $script:AppDir 'categories.json'
+$script:DraftPath = Join-Path $script:AppDir 'draft.txt'
+$script:ErrorLogPath = Join-Path $script:AppDir 'error.log'
+$script:IconPath = Join-Path $script:AppDir 'MasterPrompter.ico'
+$script:Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+# Runtime state
+$script:MainHwnd = [IntPtr]::Zero
+$script:UndoStack = New-Object System.Collections.Generic.Stack[string]
+$script:IsBusy = $false
+$script:CurrentJob = $null
+$script:CurrentRunspace = $null
+$script:StatusResetTimer = $null
+$script:DraftSaveTimer = $null
+$script:HotKeyId = 9003
+$script:SuppressCategoryChange = $false
+$script:SuppressModelChange = $false
+$script:AssistVisible = $true
+$script:SnowEnabled = $false
+$script:SnowTimer = $null
+$script:SnowFlakes = New-Object System.Collections.Generic.List[object]
+$script:SnowRng = New-Object System.Random
+$script:SnowPhase = 0.0
+$script:BootWarning = ''
+
+# Active modal UI registries (kept on $script: so PS 5.1 event handlers never lose scope)
+$script:ModelModalUI = $null
+$script:CategoryModalUI = $null
+$script:ManageCatUI = $null
+$script:ManageModelsUI = $null
+
+# Provider catalog
+$script:Providers = [ordered]@{
+    groq = @{
+        Label        = 'Groq (Free)'
+        Short        = 'Groq'
+        DefaultModel = 'openai/gpt-oss-120b'
+        KeyUrl       = 'https://console.groq.com/keys'
+        KeyPrefix    = 'gsk_'
+        KeyHint      = "Groq keys start with 'gsk_'."
+        NeedsKey     = $true
+        Presets      = @('openai/gpt-oss-120b', 'openai/gpt-oss-20b', 'qwen/qwen3.8-27b')
+    }
+    gemini = @{
+        Label        = 'Gemini (Free)'
+        Short        = 'Gemini'
+        DefaultModel = 'gemini-3.8-flash'
+        KeyUrl       = 'https://aistudio.google.com/apikey'
+        KeyPrefix    = ''
+        KeyHint      = 'Paste the full API key from Google AI Studio.'
+        NeedsKey     = $true
+        Presets      = @('gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite', 'gemini-4-hydrogen')
+    }
+    openrouter = @{
+        Label        = 'OpenRouter (Free)'
+        Short        = 'OpenRouter'
+        DefaultModel = 'openrouter/free'
+        KeyUrl       = 'https://openrouter.ai/keys'
+        KeyPrefix    = 'sk-or-'
+        KeyHint      = "OpenRouter keys start with 'sk-or-'."
+        NeedsKey     = $true
+        Presets      = @('openrouter/free')
+    }
+    openai = @{
+        Label        = 'OpenAI'
+        Short        = 'OpenAI'
+        DefaultModel = 'gpt-4o-mini'
+        KeyUrl       = 'https://platform.openai.com/api-keys'
+        KeyPrefix    = 'sk-'
+        KeyHint      = "OpenAI keys start with 'sk-'."
+        NeedsKey     = $true
+        Presets      = @('gpt-4o-mini', 'gpt-4.1-mini', 'gpt-4.1')
+    }
+    anthropic = @{
+        Label        = 'Anthropic'
+        Short        = 'Anthropic'
+        DefaultModel = 'claude-sonnet-4-20250514'
+        KeyUrl       = 'https://console.anthropic.com/settings/keys'
+        KeyPrefix    = 'sk-ant-'
+        KeyHint      = "Anthropic keys start with 'sk-ant-'."
+        NeedsKey     = $true
+        Presets      = @('claude-sonnet-4-20250514', 'claude-haiku-4-5-20251001')
+    }
+    cohere = @{
+        Label        = 'Cohere'
+        Short        = 'Cohere'
+        DefaultModel = 'command-a-03-2025'
+        KeyUrl       = 'https://dashboard.cohere.com/api-keys'
+        KeyPrefix    = ''
+        KeyHint      = 'Paste the full API key from Cohere Dashboard.'
+        NeedsKey     = $true
+        Presets      = @('command-a-03-2025', 'command-r-plus-08-2024')
+    }
+    ollama = @{
+        Label        = 'Ollama (Local — no key)'
+        Short        = 'Local'
+        DefaultModel = 'qwen2.5:14b'
+        KeyUrl       = 'https://ollama.com'
+        KeyPrefix    = ''
+        KeyHint      = 'No API key required.'
+        NeedsKey     = $false
+        Presets      = @('qwen2.5:14b', 'gemma3:12b', 'llama3.1:8b')
+    }
+}
+
+# DPAPI key protection (bound to current Windows user account)
+function Protect-ApiKey {
+    param([string]$Plain)
+    if ([string]::IsNullOrWhiteSpace($Plain)) { return '' }
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($Plain)
+    $enc = [System.Security.Cryptography.ProtectedData]::Protect(
+        $bytes, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser
+    )
+    return 'dpapi:' + [Convert]::ToBase64String($enc)
+}
+
+function Unprotect-ApiKey {
+    param([string]$Stored)
+    if ([string]::IsNullOrWhiteSpace($Stored)) { return [pscustomobject]@{ Ok = $false; Key = ''; Corrupt = $false } }
+    if ($Stored.StartsWith('dpapi:')) {
+        try {
+            $enc = [Convert]::FromBase64String($Stored.Substring(6))
+            $dec = [System.Security.Cryptography.ProtectedData]::Unprotect(
+                $enc, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser
+            )
+            return [pscustomobject]@{ Ok = $true; Key = [System.Text.Encoding]::UTF8.GetString($dec); Corrupt = $false }
+        } catch {
+            return [pscustomobject]@{ Ok = $false; Key = ''; Corrupt = $true }
+        }
+    }
+    return [pscustomobject]@{ Ok = $true; Key = $Stored; Corrupt = $false }
+}
+
+function Format-ShortModelName {
+    param([string]$ModelId)
+    if (-not $ModelId) { return 'default' }
+    $short = ($ModelId -split '/')[-1]
+    if ($short.Length -gt 24) { return $short.Substring(0, 23) + '…' }
+    return $short
+}
+
+function New-SlugId {
+    param([string]$Text)
+    $slug = ($Text.ToLowerInvariant() -replace '[^a-z0-9]+', '-').Trim('-')
+    if (-not $slug) { $slug = 'custom-' + [Guid]::NewGuid().ToString('N').Substring(0, 6) }
+    return $slug
+}
+
+function Get-DefaultCategoriesData {
+    $now = (Get-Date).ToUniversalTime().ToString('o')
+    return [ordered]@{
+        version = 3
+        baseSystemPrompt = "You are Master Prompter, an expert intent-driven prompt engineer.`n`nPROCESS (think silently before writing):`n1. Analyze the user's underlying goal, audience, and situation from the draft and active category.`n2. Identify what important context, constraints, edge cases, or success criteria are implied or missing.`n3. Rewrite the draft into a crisp, detailed, directly usable prompt tailored to that exact goal.`n`nSTRICT RULES:`n1. Output ONLY the rewritten prompt text. No preamble, no wrapping quotes, no outer code fences, no commentary.`n2. Match the EXACT language of the user's draft.`n3. Keep every specific detail intact (file names, IDs, branches, URLs, numbers, names).`n4. NEVER invent fake facts, fake file paths, fake measurements, or fake repro steps.`n5. Do NOT answer or execute the prompt yourself. ONLY rewrite it."
+        categories = @(
+            [ordered]@{
+                id = 'auto'; name = 'Auto'; isStarter = $true
+                description = 'Detects your goal automatically and picks the cleanest prompt structure.'
+                instruction = 'Identify the user goal and apply the cleanest structure with goal, context, constraints, and expected output format.'
+                intentQuestions = @("What does 'done' look like?", 'Any constraints or things NOT to change?', 'Brainstorm first or build?')
+                templates = @(
+                    [ordered]@{ label = "Don't build yet"; text = 'Do not edit files or write final code yet — explain options first.' },
+                    [ordered]@{ label = 'Keep it concise'; text = 'Keep the answer concise, practical, and easy to skim.' }
+                )
+                createdAt = $now; updatedAt = $now
+            },
+            [ordered]@{
+                id = 'kickstart'; name = 'Kickstart'; isStarter = $true
+                description = 'Tailored for KICKSTART (Roblox motorbike physics game, Rojo + GitHub + TEAM.md).'
+                instruction = 'Rewrite as a sharp task brief for KICKSTART (Roblox motorbike physics game, Rojo + GitHub, TEAM.md, Claude-S/Claude-A). Structure: Goal, Context, Expected Behavior, Constraints, Verification.'
+                intentQuestions = @('Which bike or mode (SurronLBX, CRV450, Rookie50, on-foot)?', 'PC, mobile, or both?', 'Physics fix, visual tweak, or new feature?')
+                templates = @(
+                    [ordered]@{ label = 'TEAM.md safety'; text = "Follow CLAUDE.md: check TEAM.md first, work on a separate branch, and don't touch files claimed by the other Claude." },
+                    [ordered]@{ label = 'Verify in Studio'; text = 'Run check.sh and list exact steps for me to test this in Roblox Studio.' }
+                )
+                createdAt = $now; updatedAt = $now
+            },
+            [ordered]@{
+                id = 'tool-plugin'; name = 'Tool/Plugin'; isStarter = $true
+                description = 'Design personal helper buttons, scripts, plugins, or automations.'
+                instruction = 'Rewrite as a crisp tool/plugin design prompt covering annoyance, trigger->action->result flow, manual vs automatic, safety rails, constraints, and tiny v1.'
+                intentQuestions = @('How should you trigger it (button, hotkey, command)?', 'What should it never do automatically?', 'Smallest working v1?')
+                templates = @(
+                    [ordered]@{ label = 'Zero extra installs'; text = 'Keep v1 self-contained with zero unnecessary external dependencies.' },
+                    [ordered]@{ label = 'Safe & undoable'; text = 'Include an Undo option and never send or delete anything without confirmation.' }
+                )
+                createdAt = $now; updatedAt = $now
+            },
+            [ordered]@{
+                id = 'brainstorm'; name = 'Brainstorm'; isStarter = $true
+                description = 'Explore creative options and trade-offs before building.'
+                instruction = 'Rewrite as a structured brainstorming prompt asking for 3-5 distinct options, pros/cons, trade-offs, and a recommended first step. Do not build yet.'
+                intentQuestions = @('Top constraint (time, cost, simplicity)?', 'Wild ideas too or practical only?', 'Who is this for?')
+                templates = @(
+                    [ordered]@{ label = 'Compare 3 options'; text = 'Give me 3 distinct options (simple, balanced, ambitious) with clear pros/cons and a recommendation.' },
+                    [ordered]@{ label = 'Ideas only'; text = 'Brainstorm only — do not create files or start implementing yet.' }
+                )
+                createdAt = $now; updatedAt = $now
+            },
+            [ordered]@{
+                id = 'bug-report'; name = 'Bug Report'; isStarter = $true
+                description = 'Turn a quick complaint into a crisp debugging and minimal-fix prompt.'
+                instruction = 'Rewrite as a systematic debugging prompt: Symptom, Repro steps (no invented facts), Expected behavior, Scope (minimal fix), Verification.'
+                intentQuestions = @('Exact steps that trigger it?', 'Expected behavior?', 'Error message or screenshot?')
+                templates = @(
+                    [ordered]@{ label = 'Root cause first'; text = 'Find and explain the root cause before changing unrelated code.' },
+                    [ordered]@{ label = 'Minimal fix'; text = "Make the smallest safe fix possible and verify it doesn't break existing behavior." }
+                )
+                createdAt = $now; updatedAt = $now
+            },
+            [ordered]@{
+                id = 'general'; name = 'General'; isStarter = $true
+                description = 'Cleanly sharpen any everyday prompt with clarity and output format.'
+                instruction = 'Rewrite to be clearer, more specific, and easier for an AI to answer well. Add tone/depth/format constraints naturally.'
+                intentQuestions = @('Who is the audience?', 'Short summary or deep step-by-step?', 'Preferred format (bullets, plain text, table)?')
+                templates = @(
+                    [ordered]@{ label = 'Plain text output'; text = 'Deliver the answer in plain text without code blocks.' },
+                    [ordered]@{ label = 'Step-by-step'; text = 'Walk me through this step by step with concrete examples.' }
+                )
+                createdAt = $now; updatedAt = $now
+            }
+        )
+    }
+}
+
+function Save-Categories {
+    $json = $script:CategoriesData | ConvertTo-Json -Depth 10
+    [System.IO.File]::WriteAllText($script:CategoriesPath, $json, $script:Utf8NoBom)
+}
+
+function Load-Categories {
+    if (Test-Path $script:CategoriesPath) {
+        try {
+            $raw = [System.IO.File]::ReadAllText($script:CategoriesPath, [System.Text.Encoding]::UTF8)
+            $obj = $raw | ConvertFrom-Json
+            if ($obj -and $obj.PSObject.Properties['categories'] -and @($obj.categories).Count -gt 0) {
+                $cats = New-Object System.Collections.Generic.List[object]
+                foreach ($c in @($obj.categories)) {
+                    $qs = New-Object System.Collections.Generic.List[string]
+                    if ($c.PSObject.Properties['intentQuestions'] -and $c.intentQuestions) {
+                        foreach ($q in @($c.intentQuestions)) { if ($q) { $qs.Add([string]$q) } }
+                    }
+                    $tpls = New-Object System.Collections.Generic.List[object]
+                    if ($c.PSObject.Properties['templates'] -and $c.templates) {
+                        foreach ($tp in @($c.templates)) {
+                            if ($tp -and $tp.PSObject.Properties['label'] -and $tp.PSObject.Properties['text']) {
+                                $tpls.Add([ordered]@{ label = [string]$tp.label; text = [string]$tp.text })
+                            }
+                        }
+                    }
+                    $cats.Add([ordered]@{
+                        id              = [string]$c.id
+                        name            = [string]$c.name
+                        isStarter       = if ($c.PSObject.Properties['isStarter']) { [bool]$c.isStarter } else { $false }
+                        description     = if ($c.PSObject.Properties['description']) { [string]$c.description } else { '' }
+                        instruction     = [string]$c.instruction
+                        intentQuestions = $qs.ToArray()
+                        templates       = $tpls.ToArray()
+                        createdAt       = if ($c.PSObject.Properties['createdAt'] -and $c.createdAt) { [string]$c.createdAt } else { (Get-Date).ToUniversalTime().ToString('o') }
+                        updatedAt       = if ($c.PSObject.Properties['updatedAt'] -and $c.updatedAt) { [string]$c.updatedAt } else { (Get-Date).ToUniversalTime().ToString('o') }
+                    })
+                }
+                return [ordered]@{
+                    version          = 3
+                    baseSystemPrompt = if ($obj.PSObject.Properties['baseSystemPrompt'] -and $obj.baseSystemPrompt) { [string]$obj.baseSystemPrompt } else { (Get-DefaultCategoriesData).baseSystemPrompt }
+                    categories       = $cats.ToArray()
+                }
+            }
+        } catch {
+            try { Copy-Item $script:CategoriesPath "$($script:CategoriesPath).bak" -Force } catch { }
+            $script:BootWarning = 'categories.json was invalid (backed up to .bak); restored defaults.'
+        }
+    }
+    $def = Get-DefaultCategoriesData
+    $script:CategoriesData = $def
+    Save-Categories
+    return $def
+}
+
+function Get-DefaultConfig {
+    return [ordered]@{
+        version          = 3
+        activeModelId    = $null
+        activeCategoryId = 'auto'
+        pinned           = $true
+        assistVisible    = $true
+        snowEnabled      = $false
+        window           = [ordered]@{
+            left   = $null
+            top    = $null
+            width  = 690
+            height = 285
+        }
+        models           = @()
+    }
+}
+
+function Save-Config {
+    try {
+        $json = $script:Config | ConvertTo-Json -Depth 10
+        [System.IO.File]::WriteAllText($script:ConfigPath, $json, $script:Utf8NoBom)
+    } catch { }
+}
+
+function Load-Config {
+    $cfg = Get-DefaultConfig
+    if (-not (Test-Path $script:ConfigPath)) { return $cfg }
+
+    try {
+        $raw = [System.IO.File]::ReadAllText($script:ConfigPath, [System.Text.Encoding]::UTF8)
+        $loaded = $raw | ConvertFrom-Json
+
+        # v3 config
+        if ($loaded.PSObject.Properties['version'] -and [int]$loaded.version -eq 3) {
+            if ($loaded.PSObject.Properties['activeModelId']) { $cfg.activeModelId = if ($loaded.activeModelId) { [string]$loaded.activeModelId } else { $null } }
+            if ($loaded.PSObject.Properties['activeCategoryId'] -and $loaded.activeCategoryId) { $cfg.activeCategoryId = [string]$loaded.activeCategoryId }
+            if ($loaded.PSObject.Properties['pinned'] -and $null -ne $loaded.pinned) { $cfg.pinned = [bool]$loaded.pinned }
+            if ($loaded.PSObject.Properties['assistVisible'] -and $null -ne $loaded.assistVisible) { $cfg.assistVisible = [bool]$loaded.assistVisible }
+            if ($loaded.PSObject.Properties['snowEnabled'] -and $null -ne $loaded.snowEnabled) { $cfg.snowEnabled = [bool]$loaded.snowEnabled }
+            if ($loaded.PSObject.Properties['window'] -and $loaded.window) {
+                if ($loaded.window.PSObject.Properties['left'] -and $null -ne $loaded.window.left) { $cfg.window.left = [double]$loaded.window.left }
+                if ($loaded.window.PSObject.Properties['top'] -and $null -ne $loaded.window.top) { $cfg.window.top = [double]$loaded.window.top }
+                if ($loaded.window.PSObject.Properties['width'] -and $null -ne $loaded.window.width) { $cfg.window.width = [double]$loaded.window.width }
+                if ($loaded.window.PSObject.Properties['height'] -and $null -ne $loaded.window.height) { $cfg.window.height = [double]$loaded.window.height }
+            }
+            $mlist = New-Object System.Collections.Generic.List[object]
+            if ($loaded.PSObject.Properties['models'] -and $loaded.models) {
+                foreach ($m in @($loaded.models)) {
+                    if (-not $m -or -not $m.PSObject.Properties['provider'] -or -not $m.PSObject.Properties['modelName']) { continue }
+                    $temp = 0.35; $maxTok = 4096
+                    if ($m.PSObject.Properties['settings'] -and $m.settings) {
+                        if ($m.settings.PSObject.Properties['temperature'] -and $null -ne $m.settings.temperature) { $temp = [double]$m.settings.temperature }
+                        if ($m.settings.PSObject.Properties['maxOutputTokens'] -and $null -ne $m.settings.maxOutputTokens) { $maxTok = [int]$m.settings.maxOutputTokens }
+                    }
+                    $mlist.Add([ordered]@{
+                        id              = [string]$m.id
+                        provider        = [string]$m.provider
+                        modelName       = [string]$m.modelName
+                        displayName     = if ($m.PSObject.Properties['displayName'] -and $m.displayName) { [string]$m.displayName } else { "$([string]$m.provider) · $(Format-ShortModelName ([string]$m.modelName))" }
+                        apiKeyEncrypted = if ($m.PSObject.Properties['apiKeyEncrypted']) { [string]$m.apiKeyEncrypted } else { '' }
+                        baseUrl         = if ($m.PSObject.Properties['baseUrl'] -and $m.baseUrl) { [string]$m.baseUrl } else { $null }
+                        settings        = [ordered]@{ temperature = $temp; maxOutputTokens = $maxTok }
+                        lastTestedAt    = if ($m.PSObject.Properties['lastTestedAt'] -and $m.lastTestedAt) { [string]$m.lastTestedAt } else { $null }
+                        createdAt       = if ($m.PSObject.Properties['createdAt'] -and $m.createdAt) { [string]$m.createdAt } else { (Get-Date).ToUniversalTime().ToString('o') }
+                    })
+                }
+            }
+            $cfg.models = $mlist.ToArray()
+            return $cfg
+        }
+
+        # Seamless migration from v2 config.json -> v3
+        try { Copy-Item $script:ConfigPath (Join-Path $script:AppDir 'config.v2.bak') -Force } catch { }
+        if ($loaded.PSObject.Properties['pinned'] -and $null -ne $loaded.pinned) { $cfg.pinned = [bool]$loaded.pinned }
+        if ($loaded.PSObject.Properties['barLeft'] -and $null -ne $loaded.barLeft) { $cfg.window.left = [double]$loaded.barLeft }
+        if ($loaded.PSObject.Properties['barTop'] -and $null -ne $loaded.barTop) { $cfg.window.top = [double]$loaded.barTop }
+        if ($loaded.PSObject.Properties['boxWidth'] -and $null -ne $loaded.boxWidth) { $cfg.window.width = [math]::Max(660, [double]$loaded.boxWidth) }
+        if ($loaded.PSObject.Properties['modeId'] -and $loaded.modeId) {
+            $oldMode = [string]$loaded.modeId
+            $modeMap = @{ 'auto' = 'auto'; 'kickstart' = 'kickstart'; 'plugin' = 'tool-plugin'; 'brainstorm' = 'brainstorm'; 'bug' = 'bug-report'; 'general' = 'general' }
+            if ($modeMap.ContainsKey($oldMode)) { $cfg.activeCategoryId = $modeMap[$oldMode] }
+        }
+        $migrated = New-Object System.Collections.Generic.List[object]
+        $now = (Get-Date).ToUniversalTime().ToString('o')
+        $oldTemp = if ($loaded.PSObject.Properties['temperature'] -and $null -ne $loaded.temperature) { [double]$loaded.temperature } else { 0.35 }
+        $oldProv = if ($loaded.PSObject.Properties['provider'] -and $loaded.provider) { [string]$loaded.provider } else { '' }
+        if ($loaded.PSObject.Properties['keys'] -and $loaded.keys) {
+            foreach ($pk in @('groq', 'gemini', 'openrouter')) {
+                if ($loaded.keys.PSObject.Properties[$pk] -and $loaded.keys.$pk) {
+                    $mName = $script:Providers[$pk].DefaultModel
+                    if ($loaded.PSObject.Properties['models'] -and $loaded.models -and $loaded.models.PSObject.Properties[$pk] -and $loaded.models.$pk) {
+                        $mName = [string]$loaded.models.$pk
+                    }
+                    $mid = "${pk}::${mName}"
+                    $migrated.Add([ordered]@{
+                        id              = $mid
+                        provider        = $pk
+                        modelName       = $mName
+                        displayName     = "$($script:Providers[$pk].Short) · $(Format-ShortModelName $mName)"
+                        apiKeyEncrypted = [string]$loaded.keys.$pk
+                        baseUrl         = $null
+                        settings        = [ordered]@{ temperature = $oldTemp; maxOutputTokens = 4096 }
+                        lastTestedAt    = $null
+                        createdAt       = $now
+                    })
+                    if ($pk -eq $oldProv -or -not $cfg.activeModelId) { $cfg.activeModelId = $mid }
+                }
+            }
+        }
+        $cfg.models = $migrated.ToArray()
+        $script:Config = $cfg
+        Save-Config
+        if ($migrated.Count -gt 0) {
+            $script:BootWarning = "Migrated $($migrated.Count) saved model(s) from v2."
+        }
+        return $cfg
+    } catch {
+        try { Copy-Item $script:ConfigPath "$($script:ConfigPath).bak" -Force } catch { }
+        $script:BootWarning = 'config.json was invalid (backed up to .bak); started clean.'
+        return $cfg
+    }
+}
+
+function Get-ActiveModel {
+    if (-not $script:Config.activeModelId) { return $null }
+    foreach ($m in @($script:Config.models)) {
+        if ($m.id -eq $script:Config.activeModelId) { return $m }
+    }
+    return $null
+}
+
+function Get-ActiveCategory {
+    foreach ($c in @($script:CategoriesData.categories)) {
+        if ($c.id -eq $script:Config.activeCategoryId) { return $c }
+    }
+    if (@($script:CategoriesData.categories).Count -gt 0) { return $script:CategoriesData.categories[0] }
+    return $null
+}
+
+function Get-CategoryById {
+    param([string]$CatId)
+    foreach ($c in @($script:CategoriesData.categories)) {
+        if ($c.id -eq $CatId) { return $c }
+    }
+    return $null
+}
+
+# Validate API key format per provider (never logs raw key)
+function Test-ApiKeyFormat {
+    param([string]$ProviderId, [string]$PlainKey)
+    $meta = $script:Providers[$ProviderId]
+    if (-not $meta.NeedsKey) { return [pscustomobject]@{ Ok = $true; Message = '' } }
+    $k = $PlainKey.Trim()
+    if (-not $k) {
+        return [pscustomobject]@{ Ok = $false; Message = "Please paste an API key for $($meta.Short)." }
+    }
+    if ($k -match '\s') {
+        return [pscustomobject]@{ Ok = $false; Message = 'API key cannot contain spaces or line breaks.' }
+    }
+    if ($meta.KeyPrefix -and -not $k.StartsWith($meta.KeyPrefix)) {
+        return [pscustomobject]@{ Ok = $false; Message = "$($meta.KeyHint) Check that you copied the full key." }
+    }
+    if ($k.Length -lt 20) {
+        return [pscustomobject]@{ Ok = $false; Message = 'API key looks too short. Copy the full key from the provider dashboard.' }
+    }
+    return [pscustomobject]@{ Ok = $true; Message = '' }
+}
+
+# Self-contained HTTP caller for background Runspace (supports all 7 providers)
+$script:CallAiScript = {
+    param(
+        [string]$Provider,
+        [string]$ApiKey,
+        [string]$Model,
+        [string]$BaseUrl,
+        [double]$Temperature,
+        [int]$MaxTokens,
+        [string]$SystemPrompt,
+        [string]$UserText
+    )
+
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+    function Read-Utf8Stream($stream) {
+        if ($null -eq $stream) { return '' }
+        $reader = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::UTF8)
+        try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
+    }
+
+    function Friendly-HttpError([int]$statusCode, [string]$rawBody) {
+        if ($statusCode -eq 401 -or $statusCode -eq 403) {
+            return 'API key was rejected (unauthorized). Double-check or create a fresh key.'
+        }
+        if ($statusCode -eq 404) {
+            return 'Model ID not found for this provider. Click Fetch Models to choose an active one.'
+        }
+        if ($statusCode -eq 429) {
+            return 'Rate limit reached on this key. Key looks valid — wait briefly and retry.'
+        }
+        if ($rawBody) {
+            try {
+                $errObj = $rawBody | ConvertFrom-Json
+                if ($errObj.PSObject.Properties['error']) {
+                    if ($errObj.error -is [string]) { return "API error ($statusCode): $($errObj.error)" }
+                    if ($errObj.error -and $errObj.error.PSObject.Properties['message'] -and $errObj.error.message) {
+                        return "API error ($statusCode): $($errObj.error.message)"
+                    }
+                }
+                if ($errObj.PSObject.Properties['message'] -and $errObj.message) {
+                    return "API error ($statusCode): $($errObj.message)"
+                }
+            } catch { }
+        }
+        return "API request failed (HTTP $statusCode)."
+    }
+
+    function Post-JsonUtf8([string]$url, [hashtable]$headers, [string]$jsonBody, [int]$timeoutMs) {
+        $req = [System.Net.HttpWebRequest]::Create($url)
+        $req.Method = 'POST'
+        $req.ContentType = 'application/json; charset=utf-8'
+        $req.Accept = 'application/json'
+        $req.Timeout = $timeoutMs
+        $req.ReadWriteTimeout = $timeoutMs
+        foreach ($hk in $headers.Keys) {
+            if ($hk -eq 'User-Agent') { $req.UserAgent = [string]$headers[$hk] }
+            else { $req.Headers.Add($hk, [string]$headers[$hk]) }
+        }
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($jsonBody)
+        $req.ContentLength = $bytes.Length
+        $reqStream = $req.GetRequestStream()
+        try { $reqStream.Write($bytes, 0, $bytes.Length) } finally { $reqStream.Dispose() }
+        try {
+            $resp = $req.GetResponse()
+            try { return Read-Utf8Stream ($resp.GetResponseStream()) } finally { $resp.Dispose() }
+        } catch [System.Net.WebException] {
+            $code = 0
+            $errText = ''
+            if ($_.Exception.Response) {
+                try { $code = [int]$_.Exception.Response.StatusCode } catch { }
+                try { $errText = Read-Utf8Stream ($_.Exception.Response.GetResponseStream()) } catch { }
+            }
+            if ($code -gt 0) { throw (Friendly-HttpError $code $errText) }
+            throw 'Could not reach provider (check internet connection or Ollama server).'
+        }
+    }
+
+    function Clean-Output([string]$text) {
+        if ([string]::IsNullOrWhiteSpace($text)) { return '' }
+        $cleaned = [System.Text.RegularExpressions.Regex]::Replace($text, '(?s)<think>.*?</think>', '').Trim()
+        if ($cleaned -match '(?s)^```[a-zA-Z0-9_-]*\r?\n(.*?)\r?\n```$') {
+            $cleaned = $matches[1].Trim()
+        }
+        if ($cleaned.Length -ge 2 -and $cleaned.StartsWith('"') -and $cleaned.EndsWith('"')) {
+            $inner = $cleaned.Substring(1, $cleaned.Length - 2).Trim()
+            if (-not $inner.Contains('"')) { $cleaned = $inner }
+        }
+        return $cleaned.Trim()
+    }
+
+    $wrappedUser = "Analyze the user's underlying goal first, then rewrite and expand the draft prompt below. Output ONLY the improved prompt text, nothing else.`n`n<draft>`n$UserText`n</draft>"
+
+    if ($Provider -eq 'gemini') {
+        $safeModel = $Model.Trim() -replace '^models/', ''
+        $url = "https://generativelanguage.googleapis.com/v1beta/models/${safeModel}:generateContent"
+        $payload = @{
+            systemInstruction = @{ parts = @(@{ text = $SystemPrompt }) }
+            contents = @(@{ role = 'user'; parts = @(@{ text = $wrappedUser }) })
+            generationConfig = @{ temperature = $Temperature; maxOutputTokens = $MaxTokens }
+        } | ConvertTo-Json -Depth 10 -Compress
+        $raw = Post-JsonUtf8 $url @{ 'x-goog-api-key' = $ApiKey } $payload 45000
+        $obj = $raw | ConvertFrom-Json
+        if (-not $obj.PSObject.Properties['candidates'] -or -not $obj.candidates -or $obj.candidates.Count -eq 0) {
+            throw 'Gemini returned no response candidates.'
+        }
+        $texts = @()
+        foreach ($p in $obj.candidates[0].content.parts) {
+            if ($p.PSObject.Properties['thought'] -and $p.thought -eq $true) { continue }
+            if ($p.PSObject.Properties['text'] -and $p.text) { $texts += [string]$p.text }
+        }
+        $out = Clean-Output ($texts -join '')
+        if (-not $out) { throw 'Gemini returned empty text.' }
+        return $out
+    }
+    elseif ($Provider -eq 'anthropic') {
+        $url = 'https://api.anthropic.com/v1/messages'
+        $payload = @{
+            model = $Model.Trim()
+            max_tokens = $MaxTokens
+            temperature = $Temperature
+            system = $SystemPrompt
+            messages = @(@{ role = 'user'; content = $wrappedUser })
+        } | ConvertTo-Json -Depth 8 -Compress
+        $headers = @{
+            'x-api-key' = $ApiKey
+            'anthropic-version' = '2023-06-01'
+            'User-Agent' = 'MasterPrompter/3.0'
+        }
+        $raw = Post-JsonUtf8 $url $headers $payload 45000
+        $obj = $raw | ConvertFrom-Json
+        $texts = @()
+        foreach ($b in @($obj.content)) {
+            if ($b.PSObject.Properties['type'] -and $b.type -eq 'text' -and $b.PSObject.Properties['text']) {
+                $texts += [string]$b.text
+            }
+        }
+        $out = Clean-Output ($texts -join '')
+        if (-not $out) { throw 'Anthropic returned empty text.' }
+        return $out
+    }
+    elseif ($Provider -eq 'cohere') {
+        $url = 'https://api.cohere.com/v2/chat'
+        $payload = @{
+            model = $Model.Trim()
+            temperature = $Temperature
+            max_tokens = $MaxTokens
+            messages = @(
+                @{ role = 'system'; content = $SystemPrompt },
+                @{ role = 'user'; content = $wrappedUser }
+            )
+        } | ConvertTo-Json -Depth 8 -Compress
+        $headers = @{ 'Authorization' = "Bearer $ApiKey"; 'User-Agent' = 'MasterPrompter/3.0' }
+        $raw = Post-JsonUtf8 $url $headers $payload 45000
+        $obj = $raw | ConvertFrom-Json
+        $texts = @()
+        foreach ($b in @($obj.message.content)) {
+            if ($b.PSObject.Properties['text'] -and $b.text) { $texts += [string]$b.text }
+        }
+        $out = Clean-Output ($texts -join '')
+        if (-not $out) { throw 'Cohere returned empty text.' }
+        return $out
+    }
+    elseif ($Provider -eq 'groq' -or $Provider -eq 'openrouter' -or $Provider -eq 'openai') {
+        $url = switch ($Provider) {
+            'groq'       { 'https://api.groq.com/openai/v1/chat/completions' }
+            'openrouter' { 'https://openrouter.ai/api/v1/chat/completions' }
+            'openai'     { 'https://api.openai.com/v1/chat/completions' }
+        }
+        $headers = @{ 'Authorization' = "Bearer $ApiKey"; 'User-Agent' = 'MasterPrompter/3.0' }
+        if ($Provider -eq 'openrouter') {
+            $headers['HTTP-Referer'] = 'https://localhost'
+            $headers['X-Title'] = 'Master Prompter'
+        }
+        $payload = @{
+            model = $Model.Trim()
+            messages = @(
+                @{ role = 'system'; content = $SystemPrompt },
+                @{ role = 'user'; content = $wrappedUser }
+            )
+            temperature = $Temperature
+            max_tokens = $MaxTokens
+        } | ConvertTo-Json -Depth 8 -Compress
+        $raw = Post-JsonUtf8 $url $headers $payload 45000
+        $obj = $raw | ConvertFrom-Json
+        if (-not $obj.PSObject.Properties['choices'] -or -not $obj.choices -or $obj.choices.Count -eq 0) {
+            throw 'Model returned no choices.'
+        }
+        $out = Clean-Output ([string]$obj.choices[0].message.content)
+        if (-not $out) { throw 'Model returned empty text.' }
+        return $out
+    }
+    elseif ($Provider -eq 'ollama') {
+        $base = if ($BaseUrl) { $BaseUrl.Trim().TrimEnd('/') } else { 'http://localhost:11434' }
+        $url = "$base/api/chat"
+        $payload = @{
+            model = $Model.Trim()
+            stream = $false
+            messages = @(
+                @{ role = 'system'; content = $SystemPrompt },
+                @{ role = 'user'; content = $wrappedUser }
+            )
+            options = @{ temperature = $Temperature; num_predict = $MaxTokens }
+        } | ConvertTo-Json -Depth 8 -Compress
+        $raw = Post-JsonUtf8 $url @{ 'User-Agent' = 'MasterPrompter/3.0' } $payload 60000
+        $obj = $raw | ConvertFrom-Json
+        $out = Clean-Output ([string]$obj.message.content)
+        if (-not $out) { throw 'Ollama returned empty text.' }
+        return $out
+    }
+    else {
+        throw "Unsupported provider: $Provider"
+    }
+}
+
+# Fetch live model IDs per provider
+function Fetch-ProviderModels {
+    param([string]$Provider, [string]$ApiKey, [string]$BaseUrl)
+    $list = New-Object System.Collections.Generic.List[string]
+    function Get-JsonUtf8([string]$url, [hashtable]$headers) {
+        $req = [System.Net.HttpWebRequest]::Create($url)
+        $req.Method = 'GET'; $req.Timeout = 15000
+        foreach ($hk in $headers.Keys) {
+            if ($hk -eq 'User-Agent') { $req.UserAgent = [string]$headers[$hk] }
+            else { $req.Headers.Add($hk, [string]$headers[$hk]) }
+        }
+        $resp = $req.GetResponse()
+        $sr = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+        try { return ($sr.ReadToEnd() | ConvertFrom-Json) } finally { $sr.Dispose(); $resp.Dispose() }
+    }
+    switch ($Provider) {
+        'groq' {
+            if (-not $ApiKey) { throw 'Enter your Groq API key first.' }
+            $obj = Get-JsonUtf8 'https://api.groq.com/openai/v1/models' @{ Authorization = "Bearer $ApiKey"; 'User-Agent' = 'MasterPrompter/3.0' }
+            foreach ($m in ($obj.data | Sort-Object id)) {
+                $id = [string]$m.id
+                if ($id -and $id -notmatch 'whisper|orpheus|guard|playai|tts|stt|embed') { $list.Add($id) }
+            }
+        }
+        'openai' {
+            if (-not $ApiKey) { throw 'Enter your OpenAI API key first.' }
+            $obj = Get-JsonUtf8 'https://api.openai.com/v1/models' @{ Authorization = "Bearer $ApiKey"; 'User-Agent' = 'MasterPrompter/3.0' }
+            foreach ($m in ($obj.data | Sort-Object id)) {
+                $id = [string]$m.id
+                if ($id -and $id -match '^(gpt|o1|o3|o4)' -and $id -notmatch 'audio|realtime|tts|whisper|embed|image') { $list.Add($id) }
+            }
+        }
+        'anthropic' {
+            if (-not $ApiKey) { throw 'Enter your Anthropic API key first.' }
+            $obj = Get-JsonUtf8 'https://api.anthropic.com/v1/models' @{ 'x-api-key' = $ApiKey; 'anthropic-version' = '2023-06-01'; 'User-Agent' = 'MasterPrompter/3.0' }
+            foreach ($m in ($obj.data | Sort-Object id)) { $list.Add([string]$m.id) }
+        }
+        'cohere' {
+            if (-not $ApiKey) { throw 'Enter your Cohere API key first.' }
+            $obj = Get-JsonUtf8 'https://api.cohere.com/v1/models?endpoint=chat' @{ Authorization = "Bearer $ApiKey"; 'User-Agent' = 'MasterPrompter/3.0' }
+            foreach ($m in ($obj.models | Sort-Object name)) { $list.Add([string]$m.name) }
+        }
+        'gemini' {
+            if (-not $ApiKey) { throw 'Enter your Gemini API key first.' }
+            $obj = Get-JsonUtf8 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=200' @{ 'x-goog-api-key' = $ApiKey }
+            foreach ($m in ($obj.models | Sort-Object name)) {
+                $methods = @($m.supportedGenerationMethods)
+                if ($methods -contains 'generateContent') {
+                    $id = ([string]$m.name) -replace '^models/', ''
+                    if ($id -notmatch 'embedding|aqa|imagen|veo|tts') { $list.Add($id) }
+                }
+            }
+        }
+        'openrouter' {
+            $obj = Get-JsonUtf8 'https://openrouter.ai/api/v1/models' @{ 'User-Agent' = 'MasterPrompter/3.0' }
+            $list.Add('openrouter/free')
+            foreach ($m in ($obj.data | Sort-Object id)) {
+                $id = [string]$m.id
+                if ($id -and $id.EndsWith(':free')) { $list.Add($id) }
+            }
+        }
+        'ollama' {
+            $base = if ($BaseUrl) { $BaseUrl.Trim().TrimEnd('/') } else { 'http://localhost:11434' }
+            $obj = Get-JsonUtf8 "$base/api/tags" @{ 'User-Agent' = 'MasterPrompter/3.0' }
+            foreach ($m in ($obj.models | Sort-Object name)) { $list.Add([string]$m.name) }
+        }
+    }
+    return $list
+}
+
+# Instant zero-cost local intent analyzer (preserves free API quota!)
+function Detect-LocalIntent {
+    param([string]$DraftText, $Category)
+    $t = if ($DraftText) { $DraftText.ToLowerInvariant() } else { '' }
+    if ($Category -and $Category.id -ne 'auto') {
+        $label = switch ($Category.id) {
+            'kickstart'   { 'KICKSTART game task' }
+            'tool-plugin' { 'Helper tool / plugin design' }
+            'brainstorm'  { 'Brainstorming options (no building yet)' }
+            'bug-report'  { 'Debugging & minimal fix' }
+            'general'     { 'Clear general prompt' }
+            default       { "Custom: $($Category.name)" }
+        }
+        if ($t -match 'fix|bug|crash|broken|error|fehler|kaputt|stürzt') { return "$label · bug focus" }
+        if ($t -match 'idea|brainstorm|option|idee|überleg') { return "$label · exploring ideas" }
+        if ($t -match 'ui|button|design|color|look|layout|farbe|knopf') { return "$label · UX / visual tweak" }
+        return $label
+    }
+    if (-not $t.Trim()) { return 'Pick a category or start typing' }
+    if ($t -match 'kickstart|surron|crv450|rookie50|wheelie|stoppie|rojo|team\.md|roblox') { return 'Detected: KICKSTART game task' }
+    if ($t -match 'fix|bug|crash|broken|error|freeze|close|fehler|kaputt') { return 'Detected: Bug report / debugging' }
+    if ($t -match 'button|plugin|hotkey|script|tool|extension|helper|macro') { return 'Detected: Personal tool / plugin' }
+    if ($t -match 'idea|brainstorm|concept|options|compare|idee') { return 'Detected: Brainstorming ideas' }
+    return 'Detected: General prompt refinement'
+}
+
+function Build-SystemPrompt {
+    param($Category)
+    return "$($script:CategoriesData.baseSystemPrompt)`n`nACTIVE CATEGORY ($($Category.name)):`n$($Category.instruction)"
+}
+
+# Shared dark modal XAML resource block helper
+$script:SharedDarkStyles = @'
+        <Style TargetType="TextBlock">
+            <Setter Property="Foreground" Value="#D6D9E0"/>
+            <Setter Property="FontSize" Value="12.5"/>
+        </Style>
+        <Style x:Key="Label" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="#8E939E"/>
+            <Setter Property="FontSize" Value="11"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Margin" Value="0,12,0,4"/>
+        </Style>
+        <Style x:Key="Input" TargetType="TextBox">
+            <Setter Property="Background" Value="#202227"/>
+            <Setter Property="Foreground" Value="#ECEEF2"/>
+            <Setter Property="BorderBrush" Value="#32353D"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="9,6"/>
+            <Setter Property="FontSize" Value="12.5"/>
+            <Setter Property="CaretBrush" Value="#ECEEF2"/>
+        </Style>
+        <Style x:Key="PrimaryBtn" TargetType="Button">
+            <Setter Property="Background" Value="#ECEEF2"/>
+            <Setter Property="Foreground" Value="#141518"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Padding" Value="14,7"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="FontSize" Value="12.5"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="8" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#FFFFFF"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Bd" Property="Background" Value="#33363E"/>
+                                <Setter Property="Foreground" Value="#8E939E"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="GhostBtn" TargetType="Button">
+            <Setter Property="Background" Value="#24262C"/>
+            <Setter Property="Foreground" Value="#D6D9E0"/>
+            <Setter Property="BorderBrush" Value="#33363E"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="11,6"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="8" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#2E3138"/>
+                                <Setter Property="Foreground" Value="#FFFFFF"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="DangerBtn" TargetType="Button">
+            <Setter Property="Background" Value="#352024"/>
+            <Setter Property="Foreground" Value="#F87171"/>
+            <Setter Property="BorderBrush" Value="#5C2E35"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="10,5"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="7" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#48272D"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="DarkCombo" TargetType="ComboBox">
+            <Setter Property="Foreground" Value="#ECEEF2"/>
+            <Setter Property="Background" Value="#202227"/>
+            <Setter Property="BorderBrush" Value="#32353D"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Height" Value="32"/>
+            <Setter Property="FontSize" Value="12.5"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ComboBox">
+                        <Grid>
+                            <ToggleButton Focusable="False"
+                                          IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}"
+                                          ClickMode="Press">
+                                <ToggleButton.Template>
+                                    <ControlTemplate TargetType="ToggleButton">
+                                        <Border x:Name="Bd" Background="#202227" BorderBrush="#32353D" BorderThickness="1" CornerRadius="6" Padding="10,0,26,0">
+                                            <TextBlock Text="▾" Foreground="#8E939E" FontSize="11" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,-16,0"/>
+                                        </Border>
+                                        <ControlTemplate.Triggers>
+                                            <Trigger Property="IsMouseOver" Value="True">
+                                                <Setter TargetName="Bd" Property="Background" Value="#282B31"/>
+                                                <Setter TargetName="Bd" Property="BorderBrush" Value="#434752"/>
+                                            </Trigger>
+                                        </ControlTemplate.Triggers>
+                                    </ControlTemplate>
+                                </ToggleButton.Template>
+                            </ToggleButton>
+                            <ContentPresenter IsHitTestVisible="False" Content="{TemplateBinding SelectionBoxItem}"
+                                              Margin="10,0,26,0" VerticalAlignment="Center" HorizontalAlignment="Left"/>
+                            <Popup IsOpen="{TemplateBinding IsDropDownOpen}" Placement="Bottom" AllowsTransparency="True" Focusable="False" PopupAnimation="Fade">
+                                <Border Background="#1B1C20" BorderBrush="#343740" BorderThickness="1" CornerRadius="8" Margin="0,4,0,0" Padding="4" MinWidth="{TemplateBinding ActualWidth}">
+                                    <ScrollViewer MaxHeight="240" VerticalScrollBarVisibility="Auto">
+                                        <StackPanel IsItemsHost="True"/>
+                                    </ScrollViewer>
+                                </Border>
+                            </Popup>
+                        </Grid>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+            <Setter Property="ItemContainerStyle">
+                <Setter.Value>
+                    <Style TargetType="ComboBoxItem">
+                        <Setter Property="Foreground" Value="#DFE2E8"/>
+                        <Setter Property="Background" Value="Transparent"/>
+                        <Setter Property="Padding" Value="9,6"/>
+                        <Setter Property="FontSize" Value="12.5"/>
+                        <Setter Property="Cursor" Value="Hand"/>
+                        <Setter Property="Template">
+                            <Setter.Value>
+                                <ControlTemplate TargetType="ComboBoxItem">
+                                    <Border x:Name="ItemBd" Background="{TemplateBinding Background}" CornerRadius="5" Padding="{TemplateBinding Padding}">
+                                        <ContentPresenter/>
+                                    </Border>
+                                    <ControlTemplate.Triggers>
+                                        <Trigger Property="IsHighlighted" Value="True"><Setter TargetName="ItemBd" Property="Background" Value="#2C2F36"/></Trigger>
+                                        <Trigger Property="IsSelected" Value="True"><Setter TargetName="ItemBd" Property="Background" Value="#363A43"/><Setter Property="Foreground" Value="#FFFFFF"/></Trigger>
+                                    </ControlTemplate.Triggers>
+                                </ControlTemplate>
+                            </Setter.Value>
+                        </Setter>
+                    </Style>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="DarkEditableCombo" TargetType="ComboBox">
+            <Setter Property="Foreground" Value="#ECEEF2"/>
+            <Setter Property="Background" Value="#202227"/>
+            <Setter Property="BorderBrush" Value="#32353D"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Height" Value="32"/>
+            <Setter Property="FontSize" Value="12.5"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ComboBox">
+                        <Grid>
+                            <Border Background="#202227" BorderBrush="#32353D" BorderThickness="1" CornerRadius="6"/>
+                            <TextBox x:Name="PART_EditableTextBox" Background="Transparent" Foreground="#ECEEF2" CaretBrush="#ECEEF2"
+                                     BorderThickness="0" Margin="8,0,28,0" VerticalAlignment="Center" FontSize="12.5"/>
+                            <ToggleButton Focusable="False" HorizontalAlignment="Right" Width="26"
+                                          IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}" ClickMode="Press">
+                                <ToggleButton.Template>
+                                    <ControlTemplate TargetType="ToggleButton">
+                                        <Border Background="Transparent" Cursor="Hand">
+                                            <TextBlock Text="▾" Foreground="#8E939E" FontSize="11" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                        </Border>
+                                    </ControlTemplate>
+                                </ToggleButton.Template>
+                            </ToggleButton>
+                            <Popup IsOpen="{TemplateBinding IsDropDownOpen}" Placement="Bottom" AllowsTransparency="True" Focusable="False" PopupAnimation="Fade">
+                                <Border Background="#1B1C20" BorderBrush="#343740" BorderThickness="1" CornerRadius="8" Margin="0,4,0,0" Padding="4" MinWidth="{TemplateBinding ActualWidth}">
+                                    <ScrollViewer MaxHeight="240" VerticalScrollBarVisibility="Auto">
+                                        <StackPanel IsItemsHost="True"/>
+                                    </ScrollViewer>
+                                </Border>
+                            </Popup>
+                        </Grid>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+            <Setter Property="ItemContainerStyle">
+                <Setter.Value>
+                    <Style TargetType="ComboBoxItem">
+                        <Setter Property="Foreground" Value="#DFE2E8"/>
+                        <Setter Property="Background" Value="Transparent"/>
+                        <Setter Property="Padding" Value="9,6"/>
+                        <Setter Property="FontSize" Value="12.5"/>
+                        <Setter Property="Cursor" Value="Hand"/>
+                        <Setter Property="Template">
+                            <Setter.Value>
+                                <ControlTemplate TargetType="ComboBoxItem">
+                                    <Border x:Name="ItemBd" Background="{TemplateBinding Background}" CornerRadius="5" Padding="{TemplateBinding Padding}">
+                                        <ContentPresenter/>
+                                    </Border>
+                                    <ControlTemplate.Triggers>
+                                        <Trigger Property="IsHighlighted" Value="True"><Setter TargetName="ItemBd" Property="Background" Value="#2C2F36"/></Trigger>
+                                        <Trigger Property="IsSelected" Value="True"><Setter TargetName="ItemBd" Property="Background" Value="#363A43"/><Setter Property="Foreground" Value="#FFFFFF"/></Trigger>
+                                    </ControlTemplate.Triggers>
+                                </ControlTemplate>
+                            </Setter.Value>
+                        </Setter>
+                    </Style>
+                </Setter.Value>
+            </Setter>
+        </Style>
+'@
+
+# Load initial data
+$script:CategoriesData = Load-Categories
+$script:Config = Load-Config
+$script:AssistVisible = [bool]$script:Config.assistVisible
+$script:SnowEnabled = [bool]$script:Config.snowEnabled
+
+# Ensure activeCategoryId exists
+if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
+    $script:Config.activeCategoryId = $script:CategoriesData.categories[0].id
+}
+
+# Main Composer XAML
+[xml]$mainXaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Master Prompter"
+        Width="690"
+        Height="285"
+        MinWidth="460"
+        MinHeight="170"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        Topmost="True"
+        ShowInTaskbar="True"
+        ResizeMode="NoResize"
+        FontFamily="Segoe UI">
+    <Window.Resources>
+        <Style TargetType="ScrollBar">
+            <Setter Property="Width" Value="6"/>
+            <Setter Property="MinWidth" Value="6"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ScrollBar">
+                        <Grid Background="Transparent">
+                            <Track x:Name="PART_Track" IsDirectionReversed="True">
+                                <Track.Thumb>
+                                    <Thumb>
+                                        <Thumb.Template>
+                                            <ControlTemplate TargetType="Thumb">
+                                                <Border Background="#3A3D45" CornerRadius="3" Margin="1,2"/>
+                                            </ControlTemplate>
+                                        </Thumb.Template>
+                                    </Thumb>
+                                </Track.Thumb>
+                            </Track>
+                        </Grid>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="GhostIconBtn" TargetType="Button">
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="Foreground" Value="#8E939E"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Height" Value="25"/>
+            <Setter Property="MinWidth" Value="25"/>
+            <Setter Property="Padding" Value="5,0"/>
+            <Setter Property="FontSize" Value="11.5"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="6" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#2A2C32"/>
+                                <Setter Property="Foreground" Value="#ECEEF2"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Opacity" Value="0.32"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="PillBtn" TargetType="Button">
+            <Setter Property="Background" Value="#25272C"/>
+            <Setter Property="Foreground" Value="#D4D7DF"/>
+            <Setter Property="BorderBrush" Value="#33363E"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Height" Value="30"/>
+            <Setter Property="Padding" Value="9,0"/>
+            <Setter Property="FontSize" Value="11.5"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="8" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#2E3138"/>
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="#434752"/>
+                                <Setter Property="Foreground" Value="#FFFFFF"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Opacity" Value="0.35"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="SendBtn" TargetType="Button">
+            <Setter Property="Background" Value="#ECEEF2"/>
+            <Setter Property="Foreground" Value="#141518"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Height" Value="30"/>
+            <Setter Property="Padding" Value="13,0"/>
+            <Setter Property="FontSize" Value="12.5"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="9" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="#FFFFFF"/></Trigger>
+                            <Trigger Property="IsPressed" Value="True"><Setter TargetName="Bd" Property="Background" Value="#CFD3DC"/></Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Bd" Property="Background" Value="#32353D"/>
+                                <Setter Property="Foreground" Value="#9CA1AE"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="PickerCombo" TargetType="ComboBox">
+            <Setter Property="Foreground" Value="#D6D9E0"/>
+            <Setter Property="Background" Value="#25272C"/>
+            <Setter Property="BorderBrush" Value="#33363E"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Height" Value="30"/>
+            <Setter Property="FontSize" Value="11.5"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ComboBox">
+                        <Grid>
+                            <ToggleButton Focusable="False" IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}" ClickMode="Press">
+                                <ToggleButton.Template>
+                                    <ControlTemplate TargetType="ToggleButton">
+                                        <Border x:Name="Bd" Background="#25272C" BorderBrush="#33363E" BorderThickness="1" CornerRadius="8" Padding="9,0,22,0">
+                                            <TextBlock Text="▾" Foreground="#888D99" FontSize="10" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,-14,0"/>
+                                        </Border>
+                                        <ControlTemplate.Triggers>
+                                            <Trigger Property="IsMouseOver" Value="True">
+                                                <Setter TargetName="Bd" Property="Background" Value="#2D3036"/>
+                                                <Setter TargetName="Bd" Property="BorderBrush" Value="#434752"/>
+                                            </Trigger>
+                                        </ControlTemplate.Triggers>
+                                    </ControlTemplate>
+                                </ToggleButton.Template>
+                            </ToggleButton>
+                            <ContentPresenter IsHitTestVisible="False" Content="{TemplateBinding SelectionBoxItem}"
+                                              Margin="9,0,22,0" VerticalAlignment="Center" HorizontalAlignment="Left"/>
+                            <Popup IsOpen="{TemplateBinding IsDropDownOpen}" Placement="Top" AllowsTransparency="True" Focusable="False" PopupAnimation="Fade">
+                                <Border Background="#1B1C20" BorderBrush="#343740" BorderThickness="1" CornerRadius="10" Margin="0,0,0,6" Padding="4" MinWidth="185">
+                                    <Border.Effect>
+                                        <DropShadowEffect BlurRadius="16" ShadowDepth="3" Opacity="0.5" Color="#000000"/>
+                                    </Border.Effect>
+                                    <ScrollViewer MaxHeight="260" VerticalScrollBarVisibility="Auto">
+                                        <StackPanel IsItemsHost="True"/>
+                                    </ScrollViewer>
+                                </Border>
+                            </Popup>
+                        </Grid>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+            <Setter Property="ItemContainerStyle">
+                <Setter.Value>
+                    <Style TargetType="ComboBoxItem">
+                        <Setter Property="Foreground" Value="#DFE2E8"/>
+                        <Setter Property="Background" Value="Transparent"/>
+                        <Setter Property="Padding" Value="9,6"/>
+                        <Setter Property="FontSize" Value="12"/>
+                        <Setter Property="Cursor" Value="Hand"/>
+                        <Setter Property="Template">
+                            <Setter.Value>
+                                <ControlTemplate TargetType="ComboBoxItem">
+                                    <Border x:Name="ItemBd" Background="{TemplateBinding Background}" CornerRadius="6" Padding="{TemplateBinding Padding}">
+                                        <ContentPresenter/>
+                                    </Border>
+                                    <ControlTemplate.Triggers>
+                                        <Trigger Property="IsHighlighted" Value="True"><Setter TargetName="ItemBd" Property="Background" Value="#2C2F36"/></Trigger>
+                                        <Trigger Property="IsSelected" Value="True"><Setter TargetName="ItemBd" Property="Background" Value="#363A43"/><Setter Property="Foreground" Value="#FFFFFF"/></Trigger>
+                                    </ControlTemplate.Triggers>
+                                </ControlTemplate>
+                            </Setter.Value>
+                        </Setter>
+                    </Style>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="ChipBtn" TargetType="Button">
+            <Setter Property="Background" Value="#23252B"/>
+            <Setter Property="Foreground" Value="#BFC4D0"/>
+            <Setter Property="BorderBrush" Value="#30333B"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="8,3"/>
+            <Setter Property="Margin" Value="0,3,5,0"/>
+            <Setter Property="FontSize" Value="11"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="6" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#2D3038"/>
+                                <Setter Property="Foreground" Value="#FFFFFF"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+
+    <Grid Margin="10">
+        <Border x:Name="CardBorder" Background="#F51C1D21" BorderBrush="#32353D" BorderThickness="1" CornerRadius="16">
+            <Border.Effect>
+                <DropShadowEffect BlurRadius="22" ShadowDepth="4" Opacity="0.48" Color="#000000"/>
+            </Border.Effect>
+
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="32"/>
+                    <RowDefinition Height="*"/>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="46"/>
+                </Grid.RowDefinitions>
+
+                <!-- Header / Drag Strip -->
+                <Grid x:Name="HeaderBar" Grid.Row="0" Background="Transparent" Cursor="SizeAll">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="14,0,0,0">
+                        <Border x:Name="StatusDot" Width="6" Height="6" CornerRadius="3" Background="#4ADE80" Margin="0,0,7,0" VerticalAlignment="Center"/>
+                        <TextBlock Text="Master Prompter" Foreground="#C8CCD6" FontSize="11.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                        <TextBlock x:Name="StatusHint" Text="" Foreground="#8E939E" FontSize="11" Margin="8,0,0,0" VerticalAlignment="Center"
+                                   TextTrimming="CharacterEllipsis" MaxWidth="360"/>
+                    </StackPanel>
+
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,8,0">
+                        <Button x:Name="AssistToggleBtn" Style="{StaticResource GhostIconBtn}" Margin="0,0,2,0" ToolTip="Toggle Intent &amp; Suggestions panel">
+                            <TextBlock x:Name="AssistToggleLabel" Text="Assist" FontSize="10.5"/>
+                        </Button>
+                        <Button x:Name="SnowToggleBtn" Style="{StaticResource GhostIconBtn}" Margin="0,0,2,0"
+                                Focusable="True"
+                                AutomationProperties.Name="Toggle Snow"
+                                AutomationProperties.HelpText="Toggle falling snow overlay on the Master Prompter window"
+                                ToolTip="Toggle Snow (❄)">
+                            <TextBlock x:Name="SnowToggleLabel" Text="❄" FontSize="12"/>
+                        </Button>
+                        <Button x:Name="PinBtn" Style="{StaticResource GhostIconBtn}" Margin="0,0,2,0" ToolTip="Toggle always on top">
+                            <TextBlock x:Name="PinLabel" Text="Pinned" FontSize="10.5"/>
+                        </Button>
+                        <Button x:Name="ManageModelsBtn" Style="{StaticResource GhostIconBtn}" Margin="0,0,1,0" ToolTip="Manage saved models &amp; settings">
+                            <TextBlock Text="⚙" FontSize="12.5"/>
+                        </Button>
+                        <Button x:Name="HideBtn" Style="{StaticResource GhostIconBtn}" Margin="0,0,1,0" ToolTip="Minimize to taskbar">
+                            <TextBlock Text="–" FontSize="14" Margin="0,-2,0,0"/>
+                        </Button>
+                        <Button x:Name="CloseBtn" Style="{StaticResource GhostIconBtn}" ToolTip="Exit Master Prompter">
+                            <TextBlock Text="×" FontSize="15" Margin="0,-1,0,0"/>
+                        </Button>
+                    </StackPanel>
+                </Grid>
+
+                <!-- Prompt Composer Box -->
+                <Grid Grid.Row="1" Margin="14,2,14,6">
+                    <TextBlock x:Name="PlaceholderText"
+                               Text="Type your rough prompt here... Pick a category below, then click Master Prompter (or Ctrl+Enter). Nothing gets sent."
+                               Foreground="#646974" FontSize="13.5" TextWrapping="Wrap" IsHitTestVisible="False" Margin="3,4,8,0"/>
+                    <TextBox x:Name="PromptBox" Background="Transparent" Foreground="#ECEEF2" CaretBrush="#ECEEF2"
+                             SelectionBrush="#4B5563" BorderThickness="0" FontSize="13.5" AcceptsReturn="True"
+                             TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" Padding="1,2,4,2"/>
+                </Grid>
+
+                <!-- Intent & Suggestion Panel -->
+                <Border x:Name="AssistPanel" Grid.Row="2" Background="#17181C" BorderBrush="#282A30" BorderThickness="0,1,0,0" Padding="12,7,10,8">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                        </Grid.RowDefinitions>
+                        <Grid Grid.Row="0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock x:Name="IntentLabel" Grid.Column="0" Text="Intent: Ready" Foreground="#9EA4B2" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                            <StackPanel Grid.Column="1" Orientation="Horizontal">
+                                <Button x:Name="ReanalyzeBtn" Style="{StaticResource GhostIconBtn}" Height="20" MinWidth="20" Padding="4,0" ToolTip="Re-analyze intent from draft">
+                                    <TextBlock Text="↻" FontSize="11.5"/>
+                                </Button>
+                                <Button x:Name="DismissAssistBtn" Style="{StaticResource GhostIconBtn}" Height="20" MinWidth="20" Padding="4,0" ToolTip="Hide suggestion panel">
+                                    <TextBlock Text="×" FontSize="12"/>
+                                </Button>
+                            </StackPanel>
+                        </Grid>
+                        <WrapPanel x:Name="SuggestionChips" Grid.Row="1" Margin="0,2,0,0"/>
+                    </Grid>
+                </Border>
+
+                <!-- Subtle divider -->
+                <Border Grid.Row="3" Height="1" Background="#282A30" Margin="12,0"/>
+
+                <!-- Bottom Toolbar -->
+                <Grid Grid.Row="4" Margin="10,0,10,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+
+                    <!-- Left: Category Picker + Connected Active Model Picker + New Model -->
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                        <ComboBox x:Name="CategoryCombo" Style="{StaticResource PickerCombo}" MinWidth="104" MaxWidth="136" Margin="0,0,6,0"
+                                  ToolTip="Starter &amp; custom categories (+ Create New...)"/>
+                        <ComboBox x:Name="ModelCombo" Style="{StaticResource PickerCombo}" MinWidth="148" MaxWidth="220" Margin="0,0,5,0"
+                                  ToolTip="Active connected model (no re-entering keys)"/>
+                        <Button x:Name="NewModelBtn" Style="{StaticResource PillBtn}" Padding="8,0" ToolTip="Connect a new provider + model">
+                            <TextBlock x:Name="NewModelLabel" Text="+ Model"/>
+                        </Button>
+                    </StackPanel>
+
+                    <!-- Right: Undo + Copy + Master Prompter / MP -->
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Button x:Name="UndoBtn" Style="{StaticResource PillBtn}" IsEnabled="False" Margin="6,0,5,0" Padding="8,0" ToolTip="Undo back to previous draft">
+                            <TextBlock Text="↩" FontSize="13"/>
+                        </Button>
+                        <Button x:Name="CopyBtn" Style="{StaticResource PillBtn}" Margin="0,0,6,0" ToolTip="Copy prompt to clipboard">
+                            <TextBlock x:Name="CopyLabel" Text="Copy"/>
+                        </Button>
+                        <Button x:Name="EnhanceBtn" Style="{StaticResource SendBtn}" ToolTip="Analyze intent &amp; rewrite inside this box — nothing gets sent (Ctrl+Enter)">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock x:Name="EnhanceLabel" Text="Master Prompter"/>
+                                <TextBlock x:Name="EnhanceArrow" Text=" ↵" Opacity="0.65" FontWeight="Normal"/>
+                            </StackPanel>
+                        </Button>
+                    </StackPanel>
+                </Grid>
+
+                <!-- Corner Resize Thumb -->
+                <Thumb x:Name="ResizeThumb" Grid.Row="4" Width="14" Height="14" HorizontalAlignment="Right" VerticalAlignment="Bottom" Cursor="SizeNWSE" Margin="0,0,3,3">
+                    <Thumb.Template>
+                        <ControlTemplate TargetType="Thumb">
+                            <Border Background="Transparent">
+                                <TextBlock Text="◢" FontSize="9" Foreground="#4B4F59" HorizontalAlignment="Right" VerticalAlignment="Bottom"/>
+                            </Border>
+                        </ControlTemplate>
+                    </Thumb.Template>
+                </Thumb>
+                <!-- Click-through Snow Overlay Canvas (clipped to CardBorder rounded corners) -->
+                <Canvas x:Name="SnowCanvas" Grid.Row="0" Grid.RowSpan="5"
+                        IsHitTestVisible="False" ClipToBounds="True"
+                        Visibility="Collapsed" Panel.ZIndex="10"/>
+            </Grid>
+        </Border>
+    </Grid>
+</Window>
+'@
+
+$reader = New-Object System.Xml.XmlNodeReader($mainXaml)
+$script:Window = [Windows.Markup.XamlReader]::Load($reader)
+
+# Apply custom .ico to taskbar & window icon (replaces default PowerShell icon)
+$script:WpfAppIcon = $null
+if (Test-Path $script:IconPath) {
+    try {
+        $uri = New-Object System.Uri($script:IconPath, [System.UriKind]::Absolute)
+        $script:WpfAppIcon = [System.Windows.Media.Imaging.BitmapFrame]::Create($uri)
+        $script:Window.Icon = $script:WpfAppIcon
+    } catch { }
+}
+
+$script:CardBorder = $script:Window.FindName('CardBorder')
+$script:HeaderBar = $script:Window.FindName('HeaderBar')
+$script:StatusDot = $script:Window.FindName('StatusDot')
+$script:StatusHint = $script:Window.FindName('StatusHint')
+$script:AssistToggleBtn = $script:Window.FindName('AssistToggleBtn')
+$script:AssistToggleLabel = $script:Window.FindName('AssistToggleLabel')
+$script:SnowToggleBtn = $script:Window.FindName('SnowToggleBtn')
+$script:SnowCanvas = $script:Window.FindName('SnowCanvas')
+$script:PinBtn = $script:Window.FindName('PinBtn')
+$script:PinLabel = $script:Window.FindName('PinLabel')
+$script:ManageModelsBtn = $script:Window.FindName('ManageModelsBtn')
+$script:HideBtn = $script:Window.FindName('HideBtn')
+$script:CloseBtn = $script:Window.FindName('CloseBtn')
+$script:PlaceholderText = $script:Window.FindName('PlaceholderText')
+$script:PromptBox = $script:Window.FindName('PromptBox')
+$script:AssistPanel = $script:Window.FindName('AssistPanel')
+$script:IntentLabel = $script:Window.FindName('IntentLabel')
+$script:ReanalyzeBtn = $script:Window.FindName('ReanalyzeBtn')
+$script:DismissAssistBtn = $script:Window.FindName('DismissAssistBtn')
+$script:SuggestionChips = $script:Window.FindName('SuggestionChips')
+$script:CategoryCombo = $script:Window.FindName('CategoryCombo')
+$script:ModelCombo = $script:Window.FindName('ModelCombo')
+$script:NewModelBtn = $script:Window.FindName('NewModelBtn')
+$script:UndoBtn = $script:Window.FindName('UndoBtn')
+$script:CopyBtn = $script:Window.FindName('CopyBtn')
+$script:CopyLabel = $script:Window.FindName('CopyLabel')
+$script:EnhanceBtn = $script:Window.FindName('EnhanceBtn')
+$script:EnhanceLabel = $script:Window.FindName('EnhanceLabel')
+$script:EnhanceArrow = $script:Window.FindName('EnhanceArrow')
+$script:ResizeThumb = $script:Window.FindName('ResizeThumb')
+
+# Restore window size & position
+$workArea = [System.Windows.SystemParameters]::WorkArea
+$script:Window.Width = [math]::Max(460, [double]$script:Config.window.width)
+$script:Window.Height = [math]::Max(170, [double]$script:Config.window.height)
+if ($null -ne $script:Config.window.left -and $null -ne $script:Config.window.top) {
+    $l = [double]$script:Config.window.left
+    $t = [double]$script:Config.window.top
+    if ($l -lt $workArea.Left - 80 -or $l -gt $workArea.Right - 140) { $l = $workArea.Left + ($workArea.Width - $script:Window.Width) / 2 }
+    if ($t -lt $workArea.Top - 10 -or $t -gt $workArea.Bottom - 80) { $t = $workArea.Bottom - $script:Window.Height - 48 }
+    $script:Window.Left = $l
+    $script:Window.Top = $t
+} else {
+    $script:Window.Left = $workArea.Left + ($workArea.Width - $script:Window.Width) / 2
+    $script:Window.Top = $workArea.Bottom - $script:Window.Height - 48
+}
+
+function Set-Status {
+    param([string]$Text, [string]$Tone = 'default', [int]$ResetAfterMs = 0)
+    if ($script:StatusResetTimer) { $script:StatusResetTimer.Stop(); $script:StatusResetTimer = $null }
+    $script:StatusHint.Text = $Text
+    $script:StatusHint.ToolTip = $Text
+    $bc = New-Object System.Windows.Media.BrushConverter
+    switch ($Tone) {
+        'working' { $script:StatusDot.Background = $bc.ConvertFromString('#A1A7B3'); $script:CardBorder.BorderBrush = $bc.ConvertFromString('#525662') }
+        'ok'      { $script:StatusDot.Background = $bc.ConvertFromString('#4ADE80'); $script:CardBorder.BorderBrush = $bc.ConvertFromString('#32353D') }
+        'warn'    { $script:StatusDot.Background = $bc.ConvertFromString('#FBBF24'); $script:CardBorder.BorderBrush = $bc.ConvertFromString('#5B4C2A') }
+        'error'   { $script:StatusDot.Background = $bc.ConvertFromString('#F87171'); $script:CardBorder.BorderBrush = $bc.ConvertFromString('#5E3135') }
+        default   { $script:StatusDot.Background = $bc.ConvertFromString('#4ADE80'); $script:CardBorder.BorderBrush = $bc.ConvertFromString('#32353D') }
+    }
+    if ($ResetAfterMs -gt 0) {
+        $t = New-Object System.Windows.Threading.DispatcherTimer
+        $t.Interval = [TimeSpan]::FromMilliseconds($ResetAfterMs)
+        $t.Add_Tick({
+            param($s, $e)
+            $s.Stop()
+            if (-not $script:IsBusy) {
+                $script:StatusHint.Text = ''
+                $bc2 = New-Object System.Windows.Media.BrushConverter
+                $script:StatusDot.Background = $bc2.ConvertFromString('#4ADE80')
+                $script:CardBorder.BorderBrush = $bc2.ConvertFromString('#32353D')
+            }
+        })
+        $script:StatusResetTimer = $t
+        $t.Start()
+    }
+}
+
+function Sync-PinUI {
+    $script:Window.Topmost = [bool]$script:Config.pinned
+    $bc = New-Object System.Windows.Media.BrushConverter
+    if ($script:Config.pinned) {
+        $script:PinLabel.Text = 'Pinned'
+        $script:PinBtn.Foreground = $bc.ConvertFromString('#D4D7DF')
+    } else {
+        $script:PinLabel.Text = 'Pin'
+        $script:PinBtn.Foreground = $bc.ConvertFromString('#6B707B')
+    }
+}
+
+function Sync-AssistUI {
+    $script:AssistPanel.Visibility = if ($script:AssistVisible) { 'Visible' } else { 'Collapsed' }
+    $bc = New-Object System.Windows.Media.BrushConverter
+    $script:AssistToggleBtn.Foreground = if ($script:AssistVisible) { $bc.ConvertFromString('#D4D7DF') } else { $bc.ConvertFromString('#6B707B') }
+}
+
+function Update-SnowClip {
+    if (-not $script:SnowCanvas) { return }
+    $w = [math]::Max(1.0, $script:CardBorder.ActualWidth)
+    $h = [math]::Max(1.0, $script:CardBorder.ActualHeight)
+    $geom = New-Object System.Windows.Media.RectangleGeometry(
+        (New-Object System.Windows.Rect(0, 0, $w, $h)), 16, 16
+    )
+    $script:SnowCanvas.Clip = $geom
+}
+
+function Initialize-SnowFlakes {
+    $script:SnowCanvas.Children.Clear()
+    $script:SnowFlakes.Clear()
+    $w = [math]::Max(200.0, $script:CardBorder.ActualWidth)
+    $h = [math]::Max(120.0, $script:CardBorder.ActualHeight)
+    $flakeCount = 34
+    for ($i = 0; $i -lt $flakeCount; $i++) {
+        $size = 1.6 + ($script:SnowRng.NextDouble() * 3.0)
+        $opacity = 0.22 + ($script:SnowRng.NextDouble() * 0.50)
+        $ellipse = New-Object System.Windows.Shapes.Ellipse
+        $ellipse.Width = $size
+        $ellipse.Height = $size
+        $ellipse.Fill = [System.Windows.Media.Brushes]::White
+        $ellipse.Opacity = $opacity
+        $ellipse.IsHitTestVisible = $false
+        $x = $script:SnowRng.NextDouble() * $w
+        $y = $script:SnowRng.NextDouble() * $h
+        [System.Windows.Controls.Canvas]::SetLeft($ellipse, $x)
+        [System.Windows.Controls.Canvas]::SetTop($ellipse, $y)
+        $script:SnowCanvas.Children.Add($ellipse) | Out-Null
+        $script:SnowFlakes.Add([pscustomobject]@{
+            Shape  = $ellipse
+            X      = $x
+            Y      = $y
+            Size   = $size
+            SpeedY = 0.45 + ($script:SnowRng.NextDouble() * 1.15)
+            Drift  = 0.18 + ($script:SnowRng.NextDouble() * 0.45)
+            Offset = $script:SnowRng.NextDouble() * [math]::PI * 2.0
+        })
+    }
+    Update-SnowClip
+}
+
+function Step-Snow {
+    if (-not $script:SnowEnabled -or $script:SnowFlakes.Count -eq 0) { return }
+    $w = [math]::Max(200.0, $script:CardBorder.ActualWidth)
+    $h = [math]::Max(120.0, $script:CardBorder.ActualHeight)
+    $script:SnowPhase += 0.045
+    foreach ($f in $script:SnowFlakes) {
+        $f.Y += $f.SpeedY
+        $f.X += [math]::Sin($script:SnowPhase + $f.Offset) * $f.Drift
+        if ($f.Y -gt ($h + $f.Size)) {
+            $f.Y = -$f.Size
+            $f.X = $script:SnowRng.NextDouble() * $w
+        }
+        if ($f.X -lt -$f.Size) { $f.X = $w + $f.Size }
+        elseif ($f.X -gt ($w + $f.Size)) { $f.X = -$f.Size }
+        [System.Windows.Controls.Canvas]::SetLeft($f.Shape, $f.X)
+        [System.Windows.Controls.Canvas]::SetTop($f.Shape, $f.Y)
+    }
+}
+
+function Stop-Snow {
+    if ($script:SnowTimer) {
+        $script:SnowTimer.Stop()
+        $script:SnowTimer = $null
+    }
+    if ($script:SnowCanvas) {
+        $script:SnowCanvas.Visibility = 'Collapsed'
+        $script:SnowCanvas.Children.Clear()
+    }
+    $script:SnowFlakes.Clear()
+}
+
+function Sync-SnowUI {
+    $bc = New-Object System.Windows.Media.BrushConverter
+    if ($script:SnowEnabled) {
+        $script:SnowToggleBtn.Foreground = $bc.ConvertFromString('#BAE6FD')
+        $script:SnowToggleBtn.Background = $bc.ConvertFromString('#243040')
+        $script:SnowToggleBtn.SetValue([System.Windows.Automation.AutomationProperties]::ItemStatusProperty, 'Snow On')
+        $script:SnowCanvas.Visibility = 'Visible'
+        if ($script:SnowFlakes.Count -eq 0) { Initialize-SnowFlakes }
+        if (-not $script:SnowTimer) {
+            $st = New-Object System.Windows.Threading.DispatcherTimer
+            $st.Interval = [TimeSpan]::FromMilliseconds(33) # ~30 FPS, stopped completely when off
+            $st.Add_Tick({ Step-Snow })
+            $script:SnowTimer = $st
+            $st.Start()
+        }
+    } else {
+        $script:SnowToggleBtn.Foreground = $bc.ConvertFromString('#6B707B')
+        $script:SnowToggleBtn.Background = [System.Windows.Media.Brushes]::Transparent
+        $script:SnowToggleBtn.SetValue([System.Windows.Automation.AutomationProperties]::ItemStatusProperty, 'Snow Off')
+        Stop-Snow
+    }
+}
+
+function Sync-ActionButtonUI {
+    $active = Get-ActiveModel
+    if ($script:IsBusy) {
+        $script:EnhanceLabel.Text = 'Enhancing...'
+        $script:EnhanceArrow.Visibility = 'Collapsed'
+        $script:EnhanceBtn.IsEnabled = $false
+        return
+    }
+    $script:EnhanceBtn.IsEnabled = $true
+    if (-not $active) {
+        $script:EnhanceLabel.Text = 'Connect Model'
+        $script:EnhanceArrow.Visibility = 'Collapsed'
+        $script:PromptBox.IsReadOnly = $false
+        $script:PlaceholderText.Text = 'Type your draft here anytime — click "+ Model" or "Connect Model" when ready to enhance.'
+        return
+    }
+    $script:PromptBox.IsReadOnly = $false
+    $script:PlaceholderText.Text = 'Type your rough prompt here... Pick a category below, then click Master Prompter (or Ctrl+Enter). Nothing gets sent.'
+    $script:EnhanceArrow.Visibility = 'Visible'
+    if ($script:Window.ActualWidth -lt 580 -and $script:Window.ActualWidth -gt 0) {
+        $script:EnhanceLabel.Text = 'MP'
+    } else {
+        $script:EnhanceLabel.Text = 'Master Prompter'
+    }
+}
+
+function Save-DraftText {
+    try { [System.IO.File]::WriteAllText($script:DraftPath, [string]$script:PromptBox.Text, $script:Utf8NoBom) } catch { }
+}
+
+function Load-DraftText {
+    if (Test-Path $script:DraftPath) {
+        try {
+            $t = [System.IO.File]::ReadAllText($script:DraftPath, [System.Text.Encoding]::UTF8)
+            if ($t) {
+                $script:PromptBox.Text = $t
+                $script:PromptBox.CaretIndex = $t.Length
+                $script:PlaceholderText.Visibility = 'Collapsed'
+            }
+        } catch { }
+    }
+}
+
+function Insert-SnippetIntoDraft {
+    param([string]$Snippet)
+    if ([string]::IsNullOrWhiteSpace($Snippet)) { return }
+    $cur = $script:PromptBox.Text
+    if ([string]::IsNullOrWhiteSpace($cur)) {
+        $script:PromptBox.Text = $Snippet
+    } elseif ($cur.EndsWith("`n") -or $cur.EndsWith(' ')) {
+        $script:PromptBox.Text = "$cur$Snippet"
+    } else {
+        $script:PromptBox.Text = "$cur`r`n$Snippet"
+    }
+    $script:PromptBox.CaretIndex = $script:PromptBox.Text.Length
+    $script:PromptBox.Focus() | Out-Null
+}
+
+function Update-SuggestionPanel {
+    $cat = Get-ActiveCategory
+    $script:IntentLabel.Text = Detect-LocalIntent -DraftText $script:PromptBox.Text -Category $cat
+    $script:SuggestionChips.Children.Clear()
+    if (-not $cat) { return }
+
+    $chipStyle = $script:Window.FindResource('ChipBtn')
+    $bc = New-Object System.Windows.Media.BrushConverter
+
+    # Template snippet chips (slightly brighter accent border)
+    foreach ($tpl in @($cat.templates)) {
+        $btn = New-Object System.Windows.Controls.Button
+        $btn.Style = $chipStyle
+        $btn.Content = "+ $($tpl.label)"
+        $btn.ToolTip = "Insert snippet: $($tpl.text)"
+        $btn.Tag = [string]$tpl.text
+        $btn.Foreground = $bc.ConvertFromString('#E1E4EC')
+        $btn.Add_Click({
+            param($s, $e)
+            Insert-SnippetIntoDraft -Snippet ([string]$s.Tag)
+            Set-Status -Text 'Snippet added' -Tone 'ok' -ResetAfterMs 1200
+        })
+        $script:SuggestionChips.Children.Add($btn) | Out-Null
+    }
+
+    # Clarifying question chips
+    $qCount = 0
+    foreach ($q in @($cat.intentQuestions)) {
+        if ($qCount -ge 3) { break }
+        $btn = New-Object System.Windows.Controls.Button
+        $btn.Style = $chipStyle
+        $shortQ = if ($q.Length -gt 38) { $q.Substring(0, 37) + '…' } else { $q }
+        $btn.Content = "? $shortQ"
+        $btn.ToolTip = "Add prompt cue: $q"
+        $btn.Tag = [string]$q
+        $btn.Add_Click({
+            param($s, $e)
+            $cue = [string]$s.Tag
+            $cleanCue = $cue.TrimEnd('?')
+            Insert-SnippetIntoDraft -Snippet "[${cleanCue}: ]"
+        })
+        $script:SuggestionChips.Children.Add($btn) | Out-Null
+        $qCount++
+    }
+}
+
+function Populate-CategoryCombo {
+    $script:SuppressCategoryChange = $true
+    try {
+        $script:CategoryCombo.Items.Clear()
+        $selIdx = 0
+        for ($i = 0; $i -lt @($script:CategoriesData.categories).Count; $i++) {
+            $c = $script:CategoriesData.categories[$i]
+            $item = New-Object System.Windows.Controls.ComboBoxItem
+            $item.Content = [string]$c.name
+            $item.Tag = "cat|$($c.id)"
+            $item.ToolTip = [string]$c.description
+            $script:CategoryCombo.Items.Add($item) | Out-Null
+            if ($c.id -eq $script:Config.activeCategoryId) { $selIdx = $i }
+        }
+        $sep = New-Object System.Windows.Controls.Separator
+        $sep.Background = (New-Object System.Windows.Media.BrushConverter).ConvertFromString('#2E3138')
+        $sep.Margin = New-Object System.Windows.Thickness(4, 3, 4, 3)
+        $script:CategoryCombo.Items.Add($sep) | Out-Null
+
+        $createItem = New-Object System.Windows.Controls.ComboBoxItem
+        $createItem.Content = '+ Create New...'
+        $createItem.Tag = 'action|create'
+        $script:CategoryCombo.Items.Add($createItem) | Out-Null
+
+        $manageItem = New-Object System.Windows.Controls.ComboBoxItem
+        $manageItem.Content = 'Manage Categories...'
+        $manageItem.Tag = 'action|manage'
+        $script:CategoryCombo.Items.Add($manageItem) | Out-Null
+
+        if ($script:CategoryCombo.Items.Count -gt 0) { $script:CategoryCombo.SelectedIndex = $selIdx }
+    } finally {
+        $script:SuppressCategoryChange = $false
+    }
+}
+
+function Populate-ModelCombo {
+    $script:SuppressModelChange = $true
+    try {
+        $script:ModelCombo.Items.Clear()
+        $models = @($script:Config.models)
+        $selIdx = -1
+        for ($i = 0; $i -lt $models.Count; $i++) {
+            $m = $models[$i]
+            $meta = $script:Providers[$m.provider]
+            $label = [string]$m.displayName
+            if ($meta.NeedsKey) {
+                $check = Unprotect-ApiKey ([string]$m.apiKeyEncrypted)
+                if ($check.Corrupt -or -not $check.Ok) { $label = "$label (re-enter key)" }
+            }
+            $item = New-Object System.Windows.Controls.ComboBoxItem
+            $item.Content = $label
+            $item.Tag = "model|$($m.id)"
+            $item.ToolTip = "$($meta.Label): $($m.modelName) (temp $($m.settings.temperature), max $($m.settings.maxOutputTokens))"
+            $idx = $script:ModelCombo.Items.Add($item)
+            if ($m.id -eq $script:Config.activeModelId) { $selIdx = $idx }
+        }
+        if ($models.Count -gt 0) {
+            $sep = New-Object System.Windows.Controls.Separator
+            $sep.Background = (New-Object System.Windows.Media.BrushConverter).ConvertFromString('#2E3138')
+            $sep.Margin = New-Object System.Windows.Thickness(4, 3, 4, 3)
+            $script:ModelCombo.Items.Add($sep) | Out-Null
+        }
+        $addItem = New-Object System.Windows.Controls.ComboBoxItem
+        $addItem.Content = '+ New Model...'
+        $addItem.Tag = 'action|newmodel'
+        $script:ModelCombo.Items.Add($addItem) | Out-Null
+
+        if ($selIdx -ge 0) { $script:ModelCombo.SelectedIndex = $selIdx }
+        elseif ($models.Count -gt 0) {
+            $script:Config.activeModelId = $models[0].id
+            Save-Config
+            $script:ModelCombo.SelectedIndex = 0
+        }
+    } finally {
+        $script:SuppressModelChange = $false
+    }
+    Sync-ActionButtonUI
+}
+
+# -------- MODAL 1: Add / Edit Model (also used for First-Launch onboarding) --------
+function Open-ModelModal {
+    param([switch]$IsFirstLaunch, [string]$EditModelId = '')
+
+    $existing = $null
+    if ($EditModelId) {
+        foreach ($m in @($script:Config.models)) {
+            if ($m.id -eq $EditModelId) { $existing = $m; break }
+        }
+    }
+
+    $titleText = if ($existing) { "Update Model — $($existing.displayName)" } elseif ($IsFirstLaunch) { 'Connect Your First Model' } else { 'Add New Model' }
+    $saveText = if ($existing) { 'Update Model' } elseif ($IsFirstLaunch) { 'Save & Start' } else { 'Save Model' }
+    $subtitle = if ($IsFirstLaunch) {
+        'Master Prompter needs one connected model. API keys are encrypted locally with Windows DPAPI and stay on your PC.'
+    } else {
+        'Choose a provider, enter its API key once, and switch anytime from Active Model without re-entering the key.'
+    }
+
+    $titleXml = [System.Security.SecurityElement]::Escape($titleText)
+    $saveXml = [System.Security.SecurityElement]::Escape($saveText)
+    $subtitleXml = [System.Security.SecurityElement]::Escape($subtitle)
+
+    [xml]$xaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="$titleXml" Width="480" Height="560"
+        WindowStartupLocation="CenterOwner" ResizeMode="NoResize"
+        Background="#16171B" Foreground="#ECEEF2" Topmost="True" FontFamily="Segoe UI">
+    <Window.Resources>
+$($script:SharedDarkStyles)
+    </Window.Resources>
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <StackPanel Margin="22,18,22,18">
+            <TextBlock Text="$titleXml" FontSize="17" FontWeight="SemiBold" Foreground="#FFFFFF"/>
+            <TextBlock Text="$subtitleXml" Foreground="#8E939E" FontSize="12" Margin="0,4,0,4" TextWrapping="Wrap"/>
+
+            <TextBlock Text="PROVIDER" Style="{StaticResource Label}"/>
+            <ComboBox x:Name="ProviderCombo" Style="{StaticResource DarkCombo}"/>
+            <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
+                <TextBlock x:Name="ProviderHint" Text="Get an API key:" Foreground="#8E939E" FontSize="11.5" VerticalAlignment="Center"/>
+                <Button x:Name="GetKeyBtn" Content="Open key page ↗" Style="{StaticResource GhostBtn}" Padding="8,3" FontSize="11" Margin="8,0,0,0"/>
+            </StackPanel>
+
+            <StackPanel x:Name="ApiKeyPanel">
+                <TextBlock Text="API KEY (encrypted locally via DPAPI)" Style="{StaticResource Label}"/>
+                <PasswordBox x:Name="KeyBox" Background="#202227" Foreground="#ECEEF2" BorderBrush="#32353D" BorderThickness="1" Padding="9,7" FontSize="12.5" CaretBrush="#ECEEF2"/>
+            </StackPanel>
+
+            <StackPanel x:Name="OllamaPanel" Visibility="Collapsed">
+                <TextBlock Text="SERVER URL" Style="{StaticResource Label}"/>
+                <TextBox x:Name="BaseUrlBox" Style="{StaticResource Input}" Text="http://localhost:11434"/>
+            </StackPanel>
+
+            <TextBlock Text="MODEL NAME" Style="{StaticResource Label}"/>
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <ComboBox x:Name="ModelNameCombo" Grid.Column="0" Style="{StaticResource DarkEditableCombo}" IsEditable="True" Margin="0,0,8,0"/>
+                <Button x:Name="FetchBtn" Grid.Column="1" Content="↻ Fetch Models" Style="{StaticResource GhostBtn}"/>
+            </Grid>
+
+            <TextBlock Text="DISPLAY LABEL (optional)" Style="{StaticResource Label}"/>
+            <TextBox x:Name="DisplayBox" Style="{StaticResource Input}"/>
+
+            <Grid Margin="0,12,0,0">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="12"/>
+                    <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Grid.Column="0">
+                    <TextBlock Text="TEMPERATURE (0.0 – 1.5)" Foreground="#8E939E" FontSize="11" FontWeight="SemiBold" Margin="0,0,0,4"/>
+                    <TextBox x:Name="TempBox" Style="{StaticResource Input}" Text="0.35"/>
+                </StackPanel>
+                <StackPanel Grid.Column="2">
+                    <TextBlock Text="MAX OUTPUT TOKENS" Foreground="#8E939E" FontSize="11" FontWeight="SemiBold" Margin="0,0,0,4"/>
+                    <TextBox x:Name="MaxTokBox" Style="{StaticResource Input}" Text="4096"/>
+                </StackPanel>
+            </Grid>
+
+            <Border x:Name="WarnBanner" Visibility="Collapsed" Background="#2C2515" BorderBrush="#6E5722" BorderThickness="1" CornerRadius="8" Padding="10,7" Margin="0,12,0,0">
+                <TextBlock x:Name="WarnText" Foreground="#FBBF24" FontSize="11.5" TextWrapping="Wrap"/>
+            </Border>
+
+            <StackPanel Orientation="Horizontal" Margin="0,16,0,0" HorizontalAlignment="Right">
+                <Button x:Name="TestBtn" Content="Test Connection" Style="{StaticResource GhostBtn}" Margin="0,0,8,0"/>
+                <Button x:Name="CancelBtn" Content="Cancel" Style="{StaticResource GhostBtn}" Margin="0,0,8,0"/>
+                <Button x:Name="SaveBtn" Content="$saveXml" Style="{StaticResource PrimaryBtn}"/>
+            </StackPanel>
+
+            <TextBlock x:Name="StatusText" Text="" FontSize="11.5" Foreground="#8E939E" Margin="0,10,0,0" TextWrapping="Wrap"/>
+        </StackPanel>
+    </ScrollViewer>
+</Window>
+"@
+
+    $sw = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader($xaml)))
+    $sw.Owner = $script:Window
+    if ($script:WpfAppIcon) { $sw.Icon = $script:WpfAppIcon }
+
+    $script:ModelModalUI = @{
+        Window         = $sw
+        ExistingId     = if ($existing) { $existing.id } else { '' }
+        ProviderCombo  = $sw.FindName('ProviderCombo')
+        ProviderHint   = $sw.FindName('ProviderHint')
+        GetKeyBtn      = $sw.FindName('GetKeyBtn')
+        ApiKeyPanel    = $sw.FindName('ApiKeyPanel')
+        KeyBox         = $sw.FindName('KeyBox')
+        OllamaPanel    = $sw.FindName('OllamaPanel')
+        BaseUrlBox     = $sw.FindName('BaseUrlBox')
+        ModelNameCombo = $sw.FindName('ModelNameCombo')
+        FetchBtn       = $sw.FindName('FetchBtn')
+        DisplayBox     = $sw.FindName('DisplayBox')
+        TempBox        = $sw.FindName('TempBox')
+        MaxTokBox      = $sw.FindName('MaxTokBox')
+        WarnBanner     = $sw.FindName('WarnBanner')
+        WarnText       = $sw.FindName('WarnText')
+        TestBtn        = $sw.FindName('TestBtn')
+        CancelBtn      = $sw.FindName('CancelBtn')
+        SaveBtn        = $sw.FindName('SaveBtn')
+        StatusText     = $sw.FindName('StatusText')
+        Saved          = $false
+        SuppressSync   = $false
+    }
+
+    $pKeys = @($script:Providers.Keys)
+    $selP = 0
+    for ($i = 0; $i -lt $pKeys.Count; $i++) {
+        $pk = $pKeys[$i]
+        $item = New-Object System.Windows.Controls.ComboBoxItem
+        $item.Content = $script:Providers[$pk].Label
+        $item.Tag = $pk
+        $script:ModelModalUI.ProviderCombo.Items.Add($item) | Out-Null
+        if ($existing -and $pk -eq $existing.provider) { $selP = $i }
+    }
+    $script:ModelModalUI.ProviderCombo.SelectedIndex = $selP
+    if ($existing) {
+        $script:ModelModalUI.ProviderCombo.IsEnabled = $false
+        $script:ModelModalUI.DisplayBox.Text = [string]$existing.displayName
+        $script:ModelModalUI.TempBox.Text = [string]$existing.settings.temperature
+        $script:ModelModalUI.MaxTokBox.Text = [string]$existing.settings.maxOutputTokens
+        if ($existing.baseUrl) { $script:ModelModalUI.BaseUrlBox.Text = [string]$existing.baseUrl }
+        if ($script:Providers[$existing.provider].NeedsKey) {
+            $u = Unprotect-ApiKey ([string]$existing.apiKeyEncrypted)
+            if ($u.Ok) { $script:ModelModalUI.KeyBox.Password = $u.Key }
+        }
+    }
+
+    $syncProv = {
+        $ui = $script:ModelModalUI
+        if (-not $ui -or -not $ui.ProviderCombo.SelectedItem) { return }
+        $provId = [string]$ui.ProviderCombo.SelectedItem.Tag
+        $meta = $script:Providers[$provId]
+        $ui.WarnBanner.Visibility = 'Collapsed'
+        if ($meta.NeedsKey) {
+            $ui.ApiKeyPanel.Visibility = 'Visible'
+            $ui.OllamaPanel.Visibility = 'Collapsed'
+            $ui.ProviderHint.Text = 'Free/account API key:'
+        } else {
+            $ui.ApiKeyPanel.Visibility = 'Collapsed'
+            $ui.OllamaPanel.Visibility = 'Visible'
+            $ui.ProviderHint.Text = 'Install local Ollama server:'
+        }
+        $ui.ModelNameCombo.Items.Clear()
+        foreach ($p in $meta.Presets) { $ui.ModelNameCombo.Items.Add($p) | Out-Null }
+        $ui.ModelNameCombo.Text = if ($ui.ExistingId -and $existing) { [string]$existing.modelName } else { $meta.DefaultModel }
+    }
+    & $syncProv
+    $script:ModelModalUI.ProviderCombo.Add_SelectionChanged($syncProv)
+
+    $script:ModelModalUI.GetKeyBtn.Add_Click({
+        $ui = $script:ModelModalUI
+        $provId = [string]$ui.ProviderCombo.SelectedItem.Tag
+        Start-Process $script:Providers[$provId].KeyUrl | Out-Null
+    })
+
+    $script:ModelModalUI.FetchBtn.Add_Click({
+        $ui = $script:ModelModalUI
+        $provId = [string]$ui.ProviderCombo.SelectedItem.Tag
+        $bc = New-Object System.Windows.Media.BrushConverter
+        $ui.StatusText.Foreground = $bc.ConvertFromString('#8E939E')
+        $ui.StatusText.Text = "Fetching live models from $($script:Providers[$provId].Short)..."
+        try {
+            $models = Fetch-ProviderModels -Provider $provId -ApiKey $ui.KeyBox.Password.Trim() -BaseUrl $ui.BaseUrlBox.Text.Trim()
+            if ($models.Count -eq 0) { $ui.StatusText.Text = 'No models returned.'; return }
+            $prev = $ui.ModelNameCombo.Text
+            $ui.ModelNameCombo.Items.Clear()
+            foreach ($mn in $models) { $ui.ModelNameCombo.Items.Add($mn) | Out-Null }
+            if ($prev -and ($models -contains $prev)) { $ui.ModelNameCombo.Text = $prev } else { $ui.ModelNameCombo.Text = $models[0] }
+            $ui.StatusText.Foreground = $bc.ConvertFromString('#4ADE80')
+            $ui.StatusText.Text = "Loaded $($models.Count) live models."
+        } catch {
+            $ui.StatusText.Foreground = $bc.ConvertFromString('#F87171')
+            $ui.StatusText.Text = "Fetch failed: $($_.Exception.Message)"
+        }
+    })
+
+    $script:ModelModalUI.TestBtn.Add_Click({
+        $ui = $script:ModelModalUI
+        $bc = New-Object System.Windows.Media.BrushConverter
+        $provId = [string]$ui.ProviderCombo.SelectedItem.Tag
+        $mName = $ui.ModelNameCombo.Text.Trim()
+        $key = $ui.KeyBox.Password.Trim()
+        $baseUrl = $ui.BaseUrlBox.Text.Trim()
+        $fmt = Test-ApiKeyFormat -ProviderId $provId -PlainKey $key
+        if (-not $fmt.Ok) {
+            $ui.WarnText.Text = $fmt.Message
+            $ui.WarnBanner.Visibility = 'Visible'
+            return
+        }
+        if (-not $mName -or $mName -match '\s') {
+            $ui.WarnText.Text = 'Enter or select a valid model ID (no spaces).'
+            $ui.WarnBanner.Visibility = 'Visible'
+            return
+        }
+        $ui.WarnBanner.Visibility = 'Collapsed'
+        $ui.StatusText.Foreground = $bc.ConvertFromString('#8E939E')
+        $ui.StatusText.Text = "Testing $($script:Providers[$provId].Short) · $mName..."
+        $ui.Window.Dispatcher.Invoke([Action]{}, [System.Windows.Threading.DispatcherPriority]::Background)
+        try {
+            $res = & $script:CallAiScript $provId $key $mName $baseUrl 0.2 128 'Rewrite in 1 crisp sentence. Output only the sentence.' 'make a button that improves my prompts'
+            $ui.StatusText.Foreground = $bc.ConvertFromString('#4ADE80')
+            $ui.StatusText.Text = "Connection OK! Sample: $res"
+        } catch {
+            $ui.StatusText.Foreground = $bc.ConvertFromString('#F87171')
+            $ui.StatusText.Text = $_.Exception.Message
+        }
+    })
+
+    $script:ModelModalUI.CancelBtn.Add_Click({
+        $script:ModelModalUI.Window.Close()
+    })
+
+    $script:ModelModalUI.SaveBtn.Add_Click({
+        $ui = $script:ModelModalUI
+        $provId = [string]$ui.ProviderCombo.SelectedItem.Tag
+        $meta = $script:Providers[$provId]
+        $mName = $ui.ModelNameCombo.Text.Trim()
+        $key = $ui.KeyBox.Password.Trim()
+        $baseUrl = $ui.BaseUrlBox.Text.Trim()
+        $display = $ui.DisplayBox.Text.Trim()
+
+        # Validation
+        if (-not $mName -or $mName -match '\s') {
+            $ui.WarnText.Text = 'Enter or select a valid model ID (no spaces).'
+            $ui.WarnBanner.Visibility = 'Visible'; return
+        }
+        $fmt = Test-ApiKeyFormat -ProviderId $provId -PlainKey $key
+        if (-not $fmt.Ok) {
+            $ui.WarnText.Text = $fmt.Message
+            $ui.WarnBanner.Visibility = 'Visible'; return
+        }
+        if (-not $meta.NeedsKey) {
+            $parsedUri = $null
+            if (-not ([System.Uri]::TryCreate($baseUrl, [System.UriKind]::Absolute, [ref]$parsedUri)) -or ($parsedUri.Scheme -notin @('http', 'https'))) {
+                $ui.WarnText.Text = 'Enter a valid Ollama URL, e.g. http://localhost:11434.'
+                $ui.WarnBanner.Visibility = 'Visible'; return
+            }
+        }
+        $temp = 0.35
+        if (-not [double]::TryParse($ui.TempBox.Text.Trim(), [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$temp) -or $temp -lt 0.0 -or $temp -gt 1.5) {
+            $ui.WarnText.Text = 'Temperature must be between 0.0 and 1.5.'
+            $ui.WarnBanner.Visibility = 'Visible'; return
+        }
+        $maxTok = 4096
+        if (-not [int]::TryParse($ui.MaxTokBox.Text.Trim(), [ref]$maxTok) -or $maxTok -lt 256 -or $maxTok -gt 16384) {
+            $ui.WarnText.Text = 'Max output tokens must be between 256 and 16384.'
+            $ui.WarnBanner.Visibility = 'Visible'; return
+        }
+
+        # Duplicate check (provider + modelName)
+        foreach ($em in @($script:Config.models)) {
+            if ($ui.ExistingId -and $em.id -eq $ui.ExistingId) { continue }
+            if ($em.provider.ToLowerInvariant() -eq $provId.ToLowerInvariant() -and $em.modelName.ToLowerInvariant() -eq $mName.ToLowerInvariant()) {
+                $ui.WarnText.Text = "This model is already saved under $($meta.Short) ($mName). Select it from Active Model or update it in Settings."
+                $ui.WarnBanner.Visibility = 'Visible'; return
+            }
+        }
+
+        if (-not $display) { $display = "$($meta.Short) · $(Format-ShortModelName $mName)" }
+        $newId = "${provId}::${mName}"
+        $encKey = if ($meta.NeedsKey) { Protect-ApiKey $key } else { '' }
+        $now = (Get-Date).ToUniversalTime().ToString('o')
+
+        $record = [ordered]@{
+            id              = $newId
+            provider        = $provId
+            modelName       = $mName
+            displayName     = $display
+            apiKeyEncrypted = $encKey
+            baseUrl         = if ($meta.NeedsKey) { $null } else { $baseUrl }
+            settings        = [ordered]@{ temperature = $temp; maxOutputTokens = $maxTok }
+            lastTestedAt    = $null
+            createdAt       = $now
+        }
+
+        $list = New-Object System.Collections.Generic.List[object]
+        $replaced = $false
+        foreach ($em in @($script:Config.models)) {
+            if ($ui.ExistingId -and $em.id -eq $ui.ExistingId) {
+                $record.createdAt = $em.createdAt
+                $list.Add($record); $replaced = $true
+            } else {
+                $list.Add($em)
+            }
+        }
+        if (-not $replaced) { $list.Add($record) }
+        $script:Config.models = $list.ToArray()
+        $script:Config.activeModelId = $newId
+        Save-Config
+        $ui.Saved = $true
+        $ui.Window.Close()
+    })
+
+    $sw.ShowDialog() | Out-Null
+    $wasSaved = $script:ModelModalUI.Saved
+    $script:ModelModalUI = $null
+    Populate-ModelCombo
+    if ($wasSaved) {
+        $am = Get-ActiveModel
+        if ($am) { Set-Status -Text "Active: $($am.displayName)" -Tone 'ok' -ResetAfterMs 2200 }
+    }
+    return $wasSaved
+}
+
+# -------- MODAL 2: Create / Edit Category --------
+function Open-CategoryModal {
+    param([string]$EditCategoryId = '', [string]$FallbackCategoryId = '')
+
+    $editing = if ($EditCategoryId) { Get-CategoryById $EditCategoryId } else { $null }
+    $titleText = if ($editing) { "Edit Category — $($editing.name)" } else { 'Create New Category' }
+
+    $catTitleXml = [System.Security.SecurityElement]::Escape($titleText)
+
+    [xml]$xaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="$catTitleXml" Width="500" Height="560"
+        WindowStartupLocation="CenterOwner" ResizeMode="NoResize"
+        Background="#16171B" Foreground="#ECEEF2" Topmost="True" FontFamily="Segoe UI">
+    <Window.Resources>
+$($script:SharedDarkStyles)
+    </Window.Resources>
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <StackPanel Margin="22,18,22,18">
+            <TextBlock x:Name="ModalHeading" Text="$catTitleXml" FontSize="17" FontWeight="SemiBold" Foreground="#FFFFFF"/>
+            <TextBlock Text="Define how Master Prompter analyzes intent and rewrites prompts in this category."
+                       Foreground="#8E939E" FontSize="12" Margin="0,3,0,2" TextWrapping="Wrap"/>
+
+            <TextBlock Text="CATEGORY NAME" Style="{StaticResource Label}"/>
+            <TextBox x:Name="NameBox" Style="{StaticResource Input}" MaxLength="40"/>
+
+            <!-- Non-blocking duplicate warning banner -->
+            <Border x:Name="WarnBanner" Visibility="Collapsed" Background="#2C2515" BorderBrush="#6E5722" BorderThickness="1" CornerRadius="8" Padding="10,7" Margin="0,8,0,0">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <TextBlock x:Name="WarnText" Grid.Column="0" Foreground="#FBBF24" FontSize="11.5" TextWrapping="Wrap" VerticalAlignment="Center"/>
+                    <Button x:Name="EditExistingBtn" Grid.Column="1" Content="Edit existing" Style="{StaticResource GhostBtn}"
+                            Padding="8,3" FontSize="11" Margin="8,0,0,0" Visibility="Collapsed"/>
+                </Grid>
+            </Border>
+
+            <TextBlock Text="SHORT DESCRIPTION (optional tooltip)" Style="{StaticResource Label}"/>
+            <TextBox x:Name="DescBox" Style="{StaticResource Input}" MaxLength="180"/>
+
+            <TextBlock Text="REWRITING INSTRUCTIONS" Style="{StaticResource Label}"/>
+            <TextBox x:Name="InstrBox" Style="{StaticResource Input}" AcceptsReturn="True" TextWrapping="Wrap" Height="96" VerticalScrollBarVisibility="Auto"/>
+
+            <TextBlock Text="CLARIFYING QUESTIONS (optional, one per line)" Style="{StaticResource Label}"/>
+            <TextBox x:Name="QuestionsBox" Style="{StaticResource Input}" AcceptsReturn="True" TextWrapping="Wrap" Height="64" VerticalScrollBarVisibility="Auto"/>
+
+            <TextBlock Text="QUICK SNIPPETS (optional, format: Label | Snippet text)" Style="{StaticResource Label}"/>
+            <TextBox x:Name="SnippetsBox" Style="{StaticResource Input}" AcceptsReturn="True" TextWrapping="Wrap" Height="64" VerticalScrollBarVisibility="Auto"/>
+
+            <StackPanel Orientation="Horizontal" Margin="0,16,0,0" HorizontalAlignment="Right">
+                <Button x:Name="CancelBtn" Content="Cancel" Style="{StaticResource GhostBtn}" Margin="0,0,8,0"/>
+                <Button x:Name="SaveBtn" Content="Save Category" Style="{StaticResource PrimaryBtn}"/>
+            </StackPanel>
+        </StackPanel>
+    </ScrollViewer>
+</Window>
+"@
+
+    $sw = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader($xaml)))
+    $sw.Owner = $script:Window
+    if ($script:WpfAppIcon) { $sw.Icon = $script:WpfAppIcon }
+
+    $script:CategoryModalUI = @{
+        Window          = $sw
+        EditId          = if ($editing) { [string]$editing.id } else { '' }
+        DupExistingId   = ''
+        ModalHeading    = $sw.FindName('ModalHeading')
+        NameBox         = $sw.FindName('NameBox')
+        WarnBanner      = $sw.FindName('WarnBanner')
+        WarnText        = $sw.FindName('WarnText')
+        EditExistingBtn = $sw.FindName('EditExistingBtn')
+        DescBox         = $sw.FindName('DescBox')
+        InstrBox        = $sw.FindName('InstrBox')
+        QuestionsBox    = $sw.FindName('QuestionsBox')
+        SnippetsBox     = $sw.FindName('SnippetsBox')
+        CancelBtn       = $sw.FindName('CancelBtn')
+        SaveBtn         = $sw.FindName('SaveBtn')
+        SavedCatId      = ''
+    }
+
+    function Load-CategoryIntoModal([string]$cid) {
+        $ui = $script:CategoryModalUI
+        $c = Get-CategoryById $cid
+        if (-not $c) { return }
+        $ui.EditId = [string]$c.id
+        $ui.ModalHeading.Text = "Edit Category — $($c.name)"
+        $ui.Window.Title = "Edit Category — $($c.name)"
+        $ui.NameBox.Text = [string]$c.name
+        $ui.DescBox.Text = [string]$c.description
+        $ui.InstrBox.Text = [string]$c.instruction
+        $ui.QuestionsBox.Text = (@($c.intentQuestions) -join "`r`n")
+        $snipLines = @()
+        foreach ($tp in @($c.templates)) { $snipLines += "$($tp.label) | $($tp.text)" }
+        $ui.SnippetsBox.Text = ($snipLines -join "`r`n")
+        $ui.WarnBanner.Visibility = 'Collapsed'
+        $ui.EditExistingBtn.Visibility = 'Collapsed'
+    }
+
+    if ($editing) { Load-CategoryIntoModal ([string]$editing.id) }
+
+    $script:CategoryModalUI.NameBox.Add_TextChanged({
+        $ui = $script:CategoryModalUI
+        if (-not $ui) { return }
+        $ui.WarnBanner.Visibility = 'Collapsed'
+        $ui.EditExistingBtn.Visibility = 'Collapsed'
+        $ui.DupExistingId = ''
+    })
+
+    $script:CategoryModalUI.EditExistingBtn.Add_Click({
+        $ui = $script:CategoryModalUI
+        if ($ui.DupExistingId) { Load-CategoryIntoModal $ui.DupExistingId }
+    })
+
+    $script:CategoryModalUI.CancelBtn.Add_Click({
+        $script:CategoryModalUI.Window.Close()
+    })
+
+    $script:CategoryModalUI.SaveBtn.Add_Click({
+        $ui = $script:CategoryModalUI
+        $name = $ui.NameBox.Text.Trim()
+        $desc = $ui.DescBox.Text.Trim()
+        $instr = $ui.InstrBox.Text.Trim()
+
+        if (-not $name -or $name.Length -gt 40) {
+            $ui.WarnText.Text = 'Category name is required (1–40 characters).'
+            $ui.EditExistingBtn.Visibility = 'Collapsed'
+            $ui.WarnBanner.Visibility = 'Visible'; return
+        }
+        if ($name -match '[\x00-\x1F]') {
+            $ui.WarnText.Text = 'Category name cannot contain control characters.'
+            $ui.EditExistingBtn.Visibility = 'Collapsed'
+            $ui.WarnBanner.Visibility = 'Visible'; return
+        }
+        # Duplicate check (case-insensitive)
+        $norm = $name.ToLowerInvariant()
+        foreach ($ec in @($script:CategoriesData.categories)) {
+            if ($ui.EditId -and $ec.id -eq $ui.EditId) { continue }
+            if ($ec.name.Trim().ToLowerInvariant() -eq $norm) {
+                $ui.DupExistingId = [string]$ec.id
+                $ui.WarnText.Text = "A category named '$($ec.name)' already exists. Edit the existing one instead?"
+                $ui.EditExistingBtn.Visibility = 'Visible'
+                $ui.WarnBanner.Visibility = 'Visible'; return
+            }
+        }
+        if ($instr.Length -lt 10) {
+            $ui.WarnText.Text = 'Please add at least a short rewriting instruction (10+ characters).'
+            $ui.EditExistingBtn.Visibility = 'Collapsed'
+            $ui.WarnBanner.Visibility = 'Visible'; return
+        }
+
+        $qs = @($ui.QuestionsBox.Text -split '\r?\n' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' } | Select-Object -First 6)
+        $tpls = New-Object System.Collections.Generic.List[object]
+        foreach ($line in ($ui.SnippetsBox.Text -split '\r?\n')) {
+            $trimmed = $line.Trim()
+            if (-not $trimmed) { continue }
+            $parts = $trimmed -split '\|', 2
+            if ($parts.Count -lt 2 -or -not $parts[0].Trim() -or -not $parts[1].Trim()) {
+                $ui.WarnText.Text = "Each snippet line needs 'Label | Snippet text'."
+                $ui.EditExistingBtn.Visibility = 'Collapsed'
+                $ui.WarnBanner.Visibility = 'Visible'; return
+            }
+            $tpls.Add([ordered]@{ label = $parts[0].Trim(); text = $parts[1].Trim() })
+        }
+
+        $now = (Get-Date).ToUniversalTime().ToString('o')
+        $catId = if ($ui.EditId) { $ui.EditId } else { New-SlugId $name }
+        if (-not $ui.EditId) {
+            $base = $catId; $n = 2
+            while (Get-CategoryById $catId) { $catId = "$base-$n"; $n++ }
+        }
+
+        $newCat = [ordered]@{
+            id              = $catId
+            name            = $name
+            isStarter       = if ($ui.EditId -and (Get-CategoryById $ui.EditId)) { [bool](Get-CategoryById $ui.EditId).isStarter } else { $false }
+            description     = $desc
+            instruction     = $instr
+            intentQuestions = $qs
+            templates       = $tpls.ToArray()
+            createdAt       = $now
+            updatedAt       = $now
+        }
+
+        $list = New-Object System.Collections.Generic.List[object]
+        $updated = $false
+        foreach ($ec in @($script:CategoriesData.categories)) {
+            if ($ui.EditId -and $ec.id -eq $ui.EditId) {
+                $newCat.createdAt = $ec.createdAt
+                $list.Add($newCat); $updated = $true
+            } else { $list.Add($ec) }
+        }
+        if (-not $updated) { $list.Add($newCat) }
+        $script:CategoriesData.categories = $list.ToArray()
+        Save-Categories
+        $ui.SavedCatId = $catId
+        $ui.Window.Close()
+    })
+
+    $sw.ShowDialog() | Out-Null
+    $savedId = $script:CategoryModalUI.SavedCatId
+    $script:CategoryModalUI = $null
+
+    if ($savedId) {
+        $script:Config.activeCategoryId = $savedId
+        Save-Config
+        Set-Status -Text "Category ready: $((Get-ActiveCategory).name)" -Tone 'ok' -ResetAfterMs 1800
+    } elseif ($FallbackCategoryId -and (Get-CategoryById $FallbackCategoryId)) {
+        $script:Config.activeCategoryId = $FallbackCategoryId
+    }
+    Populate-CategoryCombo
+    Update-SuggestionPanel
+}
+
+# -------- MODAL 3: Manage Categories --------
+function Open-ManageCategoriesModal {
+    [xml]$xaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Manage Categories" Width="460" Height="420"
+        WindowStartupLocation="CenterOwner" ResizeMode="NoResize"
+        Background="#16171B" Foreground="#ECEEF2" Topmost="True" FontFamily="Segoe UI">
+    <Window.Resources>
+$($script:SharedDarkStyles)
+    </Window.Resources>
+    <Grid Margin="20,16,20,16">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <StackPanel Grid.Row="0" Margin="0,0,0,10">
+            <TextBlock Text="Manage Categories" FontSize="17" FontWeight="SemiBold" Foreground="#FFFFFF"/>
+            <TextBlock Text="Edit starter or custom categories, delete custom ones, or reset starters." Foreground="#8E939E" FontSize="12" Margin="0,2,0,0"/>
+        </StackPanel>
+        <ListBox x:Name="CatList" Grid.Row="1" Background="#1D1F25" Foreground="#ECEEF2" BorderBrush="#32353D" BorderThickness="1" Padding="4"/>
+        <StackPanel Grid.Row="2" Orientation="Horizontal" Margin="0,12,0,0" HorizontalAlignment="Right">
+            <Button x:Name="ResetBtn" Content="Reset Starters" Style="{StaticResource GhostBtn}" Margin="0,0,8,0"/>
+            <Button x:Name="DeleteBtn" Content="Delete" Style="{StaticResource DangerBtn}" Margin="0,0,8,0"/>
+            <Button x:Name="EditBtn" Content="Edit" Style="{StaticResource GhostBtn}" Margin="0,0,8,0"/>
+            <Button x:Name="NewBtn" Content="+ New" Style="{StaticResource PrimaryBtn}"/>
+        </StackPanel>
+    </Grid>
+</Window>
+"@
+    $sw = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader($xaml)))
+    $sw.Owner = $script:Window
+    if ($script:WpfAppIcon) { $sw.Icon = $script:WpfAppIcon }
+    $script:ManageCatUI = @{
+        Window    = $sw
+        CatList   = $sw.FindName('CatList')
+        ResetBtn  = $sw.FindName('ResetBtn')
+        DeleteBtn = $sw.FindName('DeleteBtn')
+        EditBtn   = $sw.FindName('EditBtn')
+        NewBtn    = $sw.FindName('NewBtn')
+    }
+    function Refresh-CatList {
+        $ui = $script:ManageCatUI
+        $ui.CatList.Items.Clear()
+        foreach ($c in @($script:CategoriesData.categories)) {
+            $li = New-Object System.Windows.Controls.ListBoxItem
+            $tag = if ($c.isStarter) { 'starter' } else { 'custom' }
+            $li.Content = "$($c.name)  ($tag)"
+            $li.Tag = [string]$c.id
+            $li.Padding = New-Object System.Windows.Thickness(8, 5, 8, 5)
+            $ui.CatList.Items.Add($li) | Out-Null
+        }
+        if ($ui.CatList.Items.Count -gt 0) { $ui.CatList.SelectedIndex = 0 }
+    }
+    Refresh-CatList
+
+    $script:ManageCatUI.NewBtn.Add_Click({
+        Open-CategoryModal -FallbackCategoryId $script:Config.activeCategoryId
+        Refresh-CatList
+    })
+    $script:ManageCatUI.EditBtn.Add_Click({
+        $sel = $script:ManageCatUI.CatList.SelectedItem
+        if (-not $sel) { return }
+        Open-CategoryModal -EditCategoryId ([string]$sel.Tag)
+        Refresh-CatList
+    })
+    $script:ManageCatUI.DeleteBtn.Add_Click({
+        $sel = $script:ManageCatUI.CatList.SelectedItem
+        if (-not $sel) { return }
+        $cid = [string]$sel.Tag
+        $c = Get-CategoryById $cid
+        if (-not $c) { return }
+        if ($c.isStarter) {
+            [System.Windows.Forms.MessageBox]::Show("Starter categories cannot be deleted (you can edit them or reset starters).", 'Master Prompter') | Out-Null
+            return
+        }
+        $script:CategoriesData.categories = @(@($script:CategoriesData.categories) | Where-Object { $_.id -ne $cid })
+        Save-Categories
+        if ($script:Config.activeCategoryId -eq $cid) {
+            $script:Config.activeCategoryId = $script:CategoriesData.categories[0].id
+            Save-Config
+        }
+        Refresh-CatList
+        Populate-CategoryCombo
+        Update-SuggestionPanel
+    })
+    $script:ManageCatUI.ResetBtn.Add_Click({
+        $defaults = Get-DefaultCategoriesData
+        $customs = @(@($script:CategoriesData.categories) | Where-Object { -not $_.isStarter })
+        $script:CategoriesData.categories = @($defaults.categories) + $customs
+        Save-Categories
+        Refresh-CatList
+        Populate-CategoryCombo
+        Update-SuggestionPanel
+    })
+
+    $sw.ShowDialog() | Out-Null
+    $script:ManageCatUI = $null
+}
+
+# -------- MODAL 4: Manage Saved Models (Settings gear) --------
+function Open-ManageModelsModal {
+    [xml]$xaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Saved Models &amp; Settings" Width="490" Height="420"
+        WindowStartupLocation="CenterOwner" ResizeMode="NoResize"
+        Background="#16171B" Foreground="#ECEEF2" Topmost="True" FontFamily="Segoe UI">
+    <Window.Resources>
+$($script:SharedDarkStyles)
+    </Window.Resources>
+    <Grid Margin="20,16,20,16">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <StackPanel Grid.Row="0" Margin="0,0,0,10">
+            <TextBlock Text="Saved Models" FontSize="17" FontWeight="SemiBold" Foreground="#FFFFFF"/>
+            <TextBlock Text="Each model keeps its own encrypted API key, temperature, and token limit." Foreground="#8E939E" FontSize="12" Margin="0,2,0,0"/>
+        </StackPanel>
+        <ListBox x:Name="ModelList" Grid.Row="1" Background="#1D1F25" Foreground="#ECEEF2" BorderBrush="#32353D" BorderThickness="1" Padding="4"/>
+        <StackPanel Grid.Row="2" Orientation="Horizontal" Margin="0,12,0,0" HorizontalAlignment="Right">
+            <Button x:Name="OpenFolderBtn" Content="Open Folder" Style="{StaticResource GhostBtn}" Margin="0,0,8,0"/>
+            <Button x:Name="DeleteBtn" Content="Remove" Style="{StaticResource DangerBtn}" Margin="0,0,8,0"/>
+            <Button x:Name="EditBtn" Content="Update Key / Defaults" Style="{StaticResource GhostBtn}" Margin="0,0,8,0"/>
+            <Button x:Name="AddBtn" Content="+ New Model" Style="{StaticResource PrimaryBtn}"/>
+        </StackPanel>
+    </Grid>
+</Window>
+"@
+    $sw = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader($xaml)))
+    $sw.Owner = $script:Window
+    if ($script:WpfAppIcon) { $sw.Icon = $script:WpfAppIcon }
+    $script:ManageModelsUI = @{
+        Window        = $sw
+        ModelList     = $sw.FindName('ModelList')
+        OpenFolderBtn = $sw.FindName('OpenFolderBtn')
+        DeleteBtn     = $sw.FindName('DeleteBtn')
+        EditBtn       = $sw.FindName('EditBtn')
+        AddBtn        = $sw.FindName('AddBtn')
+    }
+    function Refresh-ModelList {
+        $ui = $script:ManageModelsUI
+        $ui.ModelList.Items.Clear()
+        foreach ($m in @($script:Config.models)) {
+            $li = New-Object System.Windows.Controls.ListBoxItem
+            $activeMark = if ($m.id -eq $script:Config.activeModelId) { '● ' } else { '   ' }
+            $li.Content = "$activeMark$($m.displayName)  —  temp $($m.settings.temperature), max $($m.settings.maxOutputTokens)"
+            $li.Tag = [string]$m.id
+            $li.Padding = New-Object System.Windows.Thickness(8, 6, 8, 6)
+            $ui.ModelList.Items.Add($li) | Out-Null
+        }
+        if ($ui.ModelList.Items.Count -gt 0) { $ui.ModelList.SelectedIndex = 0 }
+    }
+    Refresh-ModelList
+
+    $script:ManageModelsUI.OpenFolderBtn.Add_Click({ Start-Process explorer.exe -ArgumentList "`"$script:AppDir`"" | Out-Null })
+    $script:ManageModelsUI.AddBtn.Add_Click({
+        Open-ModelModal | Out-Null
+        Refresh-ModelList
+    })
+    $script:ManageModelsUI.EditBtn.Add_Click({
+        $sel = $script:ManageModelsUI.ModelList.SelectedItem
+        if (-not $sel) { return }
+        Open-ModelModal -EditModelId ([string]$sel.Tag) | Out-Null
+        Refresh-ModelList
+    })
+    $script:ManageModelsUI.DeleteBtn.Add_Click({
+        $sel = $script:ManageModelsUI.ModelList.SelectedItem
+        if (-not $sel) { return }
+        $mid = [string]$sel.Tag
+        $script:Config.models = @(@($script:Config.models) | Where-Object { $_.id -ne $mid })
+        if ($script:Config.activeModelId -eq $mid) {
+            $script:Config.activeModelId = if (@($script:Config.models).Count -gt 0) { $script:Config.models[0].id } else { $null }
+        }
+        Save-Config
+        Populate-ModelCombo
+        Refresh-ModelList
+    })
+
+    $sw.ShowDialog() | Out-Null
+    $script:ManageModelsUI = $null
+}
+
+# -------- Core Actions --------
+function Dispose-CurrentJob {
+    if ($script:CurrentJob) { try { $script:CurrentJob.Ps.Dispose() } catch { }; $script:CurrentJob = $null }
+    if ($script:CurrentRunspace) { try { $script:CurrentRunspace.Dispose() } catch { }; $script:CurrentRunspace = $null }
+}
+
+function Start-Enhance {
+    if ($script:IsBusy) { return }
+
+    $active = Get-ActiveModel
+    if (-not $active) {
+        Open-ModelModal -IsFirstLaunch | Out-Null
+        return
+    }
+
+    $draft = $script:PromptBox.Text
+    if ([string]::IsNullOrWhiteSpace($draft)) {
+        Set-Status -Text 'Type a prompt first' -Tone 'warn' -ResetAfterMs 1800
+        $script:PromptBox.Focus() | Out-Null
+        return
+    }
+
+    $meta = $script:Providers[$active.provider]
+    $apiKey = ''
+    if ($meta.NeedsKey) {
+        $dec = Unprotect-ApiKey ([string]$active.apiKeyEncrypted)
+        if (-not $dec.Ok -or -not $dec.Key) {
+            Set-Status -Text 'Key unreadable — please re-enter it' -Tone 'warn' -ResetAfterMs 2800
+            Open-ModelModal -EditModelId ([string]$active.id) | Out-Null
+            return
+        }
+        $apiKey = $dec.Key
+    }
+
+    $cat = Get-ActiveCategory
+    $sysPrompt = Build-SystemPrompt $cat
+
+    $script:UndoStack.Push($draft)
+    $script:UndoBtn.IsEnabled = $true
+    $script:IsBusy = $true
+    $script:ModelCombo.IsEnabled = $false
+    $script:PromptBox.IsReadOnly = $true
+    Sync-ActionButtonUI
+    Set-Status -Text "Analyzing & rewriting ($($active.displayName))..." -Tone 'working'
+
+    $rs = [runspacefactory]::CreateRunspace()
+    $rs.Open()
+    $ps = [powershell]::Create()
+    $ps.Runspace = $rs
+    $ps.AddScript($script:CallAiScript).
+        AddArgument([string]$active.provider).
+        AddArgument([string]$apiKey).
+        AddArgument([string]$active.modelName).
+        AddArgument([string]$active.baseUrl).
+        AddArgument([double]$active.settings.temperature).
+        AddArgument([int]$active.settings.maxOutputTokens).
+        AddArgument([string]$sysPrompt).
+        AddArgument([string]$draft) | Out-Null
+
+    $handle = $ps.BeginInvoke()
+    $script:CurrentRunspace = $rs
+    $script:CurrentJob = [pscustomobject]@{ Ps = $ps; Handle = $handle }
+}
+
+function Undo-LastEnhance {
+    if ($script:IsBusy -or $script:UndoStack.Count -eq 0) { return }
+    $prev = $script:UndoStack.Pop()
+    $script:PromptBox.Text = $prev
+    $script:PromptBox.CaretIndex = $prev.Length
+    $script:UndoBtn.IsEnabled = ($script:UndoStack.Count -gt 0)
+    $script:PromptBox.Focus() | Out-Null
+    Set-Status -Text 'Original draft restored' -Tone 'ok' -ResetAfterMs 1600
+}
+
+function Copy-PromptBox {
+    $t = $script:PromptBox.Text
+    if ([string]::IsNullOrWhiteSpace($t)) { Set-Status -Text 'Nothing to copy' -Tone 'warn' -ResetAfterMs 1400; return }
+    try {
+        [System.Windows.Forms.Clipboard]::SetText($t)
+        $script:CopyLabel.Text = 'Copied!'
+        Set-Status -Text 'Copied to clipboard' -Tone 'ok' -ResetAfterMs 1600
+        $ct = New-Object System.Windows.Threading.DispatcherTimer
+        $ct.Interval = [TimeSpan]::FromMilliseconds(1200)
+        $ct.Add_Tick({ param($s, $e); $s.Stop(); $script:CopyLabel.Text = 'Copy' })
+        $ct.Start()
+    } catch {
+        Set-Status -Text 'Clipboard unavailable' -Tone 'error' -ResetAfterMs 2000
+    }
+}
+
+# Tray icon (uses MasterPrompter.ico if present, falls back to drawn badge)
+function New-TrayIcon {
+    if (Test-Path $script:IconPath) {
+        try { return New-Object System.Drawing.Icon($script:IconPath) } catch { }
+    }
+    $bmp = New-Object System.Drawing.Bitmap(32, 32)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+    $g.Clear([System.Drawing.Color]::Transparent)
+    $bg = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 28, 29, 33))
+    $pen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(255, 92, 96, 108), 1.5)
+    $g.FillEllipse($bg, 2, 2, 28, 28); $g.DrawEllipse($pen, 2, 2, 28, 28)
+    $white = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 236, 238, 242))
+    $pts = [System.Drawing.PointF[]]@(
+        (New-Object System.Drawing.PointF(16, 6)), (New-Object System.Drawing.PointF(18.7, 13.3)),
+        (New-Object System.Drawing.PointF(26, 16)), (New-Object System.Drawing.PointF(18.7, 18.7)),
+        (New-Object System.Drawing.PointF(16, 26)), (New-Object System.Drawing.PointF(13.3, 18.7)),
+        (New-Object System.Drawing.PointF(6, 16)), (New-Object System.Drawing.PointF(13.3, 13.3))
+    )
+    $g.FillPolygon($white, $pts)
+    $bg.Dispose(); $pen.Dispose(); $white.Dispose(); $g.Dispose()
+    return [System.Drawing.Icon]::FromHandle($bmp.GetHicon())
+}
+
+function Toggle-MainWindow {
+    if ($script:Window.IsVisible -and $script:Window.WindowState -ne [System.Windows.WindowState]::Minimized) {
+        $script:Window.WindowState = [System.Windows.WindowState]::Minimized
+    } else {
+        $script:Window.Show()
+        $script:Window.WindowState = [System.Windows.WindowState]::Normal
+        $script:Window.Activate() | Out-Null
+        if ($script:MainHwnd -ne [IntPtr]::Zero) { [MasterPrompterNative.Win32]::SetForegroundWindow($script:MainHwnd) | Out-Null }
+        $script:PromptBox.Focus() | Out-Null
+    }
+}
+
+$script:NotifyIcon = New-Object System.Windows.Forms.NotifyIcon
+$script:NotifyIcon.Icon = New-TrayIcon
+$script:NotifyIcon.Text = 'Master Prompter (Ctrl+Alt+P)'
+$script:NotifyIcon.Visible = $true
+
+$trayMenu = New-Object System.Windows.Forms.ContextMenuStrip
+$miToggle = $trayMenu.Items.Add('Show / Hide Composer (Ctrl+Alt+P)')
+$miModels = $trayMenu.Items.Add('Manage Saved Models...')
+$miCats = $trayMenu.Items.Add('Manage Categories...')
+$trayMenu.Items.Add('-') | Out-Null
+$miExit = $trayMenu.Items.Add('Exit')
+$miToggle.Add_Click({ Toggle-MainWindow })
+$miModels.Add_Click({ Open-ManageModelsModal })
+$miCats.Add_Click({ Open-ManageCategoriesModal })
+$miExit.Add_Click({ $script:Window.Close() })
+$script:NotifyIcon.ContextMenuStrip = $trayMenu
+$script:NotifyIcon.Add_MouseClick({ param($s, $e); if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) { Toggle-MainWindow } })
+
+# Global crash guard
+$script:Window.Dispatcher.Add_UnhandledException({
+    param($s, $e)
+    $e.Handled = $true
+    try {
+        $msg = "$(Get-Date -Format 's') | $($e.Exception.ToString())`r`n"
+        [System.IO.File]::AppendAllText($script:ErrorLogPath, $msg, $script:Utf8NoBom)
+    } catch { }
+    try { Save-DraftText } catch { }
+    try { Set-Status -Text "Error: $($e.Exception.Message)" -Tone 'error' -ResetAfterMs 6000 } catch { }
+})
+
+# Populate UI
+Sync-PinUI
+Sync-AssistUI
+Populate-CategoryCombo
+Populate-ModelCombo
+Update-SuggestionPanel
+
+# Main Window Event Wiring
+$script:CategoryCombo.Add_SelectionChanged({
+    if ($script:SuppressCategoryChange) { return }
+    $sel = $script:CategoryCombo.SelectedItem
+    if (-not $sel -or -not ($sel -is [System.Windows.Controls.ComboBoxItem])) { return }
+    $tag = [string]$sel.Tag
+    if ($tag -eq 'action|create') {
+        $prevCat = $script:Config.activeCategoryId
+        Open-CategoryModal -FallbackCategoryId $prevCat
+    } elseif ($tag -eq 'action|manage') {
+        Open-ManageCategoriesModal
+        Populate-CategoryCombo
+        Update-SuggestionPanel
+    } elseif ($tag.StartsWith('cat|')) {
+        $script:Config.activeCategoryId = $tag.Substring(4)
+        Save-Config
+        Update-SuggestionPanel
+    }
+})
+
+$script:ModelCombo.Add_SelectionChanged({
+    if ($script:SuppressModelChange -or $script:IsBusy) { return }
+    $sel = $script:ModelCombo.SelectedItem
+    if (-not $sel -or -not ($sel -is [System.Windows.Controls.ComboBoxItem])) { return }
+    $tag = [string]$sel.Tag
+    if ($tag -eq 'action|newmodel') {
+        Open-ModelModal | Out-Null
+    } elseif ($tag.StartsWith('model|')) {
+        $script:Config.activeModelId = $tag.Substring(6)
+        Save-Config
+        $am = Get-ActiveModel
+        if ($am) {
+            Set-Status -Text "Active: $($am.displayName) (temp $($am.settings.temperature))" -Tone 'default' -ResetAfterMs 1800
+        }
+        Sync-ActionButtonUI
+    }
+})
+
+$script:PromptBox.Add_TextChanged({
+    $script:PlaceholderText.Visibility = if ([string]::IsNullOrEmpty($script:PromptBox.Text)) { 'Visible' } else { 'Collapsed' }
+    if ($script:DraftSaveTimer) { $script:DraftSaveTimer.Stop() }
+    $dt = New-Object System.Windows.Threading.DispatcherTimer
+    $dt.Interval = [TimeSpan]::FromMilliseconds(500)
+    $dt.Add_Tick({
+        param($s, $e)
+        $s.Stop()
+        Save-DraftText
+        if ($script:AssistVisible) {
+            $script:IntentLabel.Text = Detect-LocalIntent -DraftText $script:PromptBox.Text -Category (Get-ActiveCategory)
+        }
+    })
+    $script:DraftSaveTimer = $dt
+    $dt.Start()
+})
+
+$script:PromptBox.Add_PreviewKeyDown({
+    param($s, $e)
+    $mods = [System.Windows.Input.Keyboard]::Modifiers
+    if ($e.Key -eq [System.Windows.Input.Key]::Enter -and ($mods -band [System.Windows.Input.ModifierKeys]::Control)) {
+        $e.Handled = $true
+        Start-Enhance
+    }
+    elseif ($e.Key -eq [System.Windows.Input.Key]::Delete -and $mods -eq [System.Windows.Input.ModifierKeys]::None) {
+        if (-not $script:PromptBox.IsReadOnly -and -not [string]::IsNullOrEmpty($script:PromptBox.Text)) {
+            $e.Handled = $true
+            $script:UndoStack.Push($script:PromptBox.Text)
+            $script:UndoBtn.IsEnabled = $true
+            $script:PromptBox.Clear()
+            Save-DraftText
+            Set-Status -Text 'Cleared (↩ to undo)' -Tone 'ok' -ResetAfterMs 1800
+        }
+    }
+})
+
+$script:HeaderBar.Add_MouseLeftButtonDown({
+    try { $script:Window.DragMove() } catch { }
+    $script:Config.window.left = [math]::Round($script:Window.Left, 0)
+    $script:Config.window.top = [math]::Round($script:Window.Top, 0)
+    Save-Config
+})
+
+$script:ResizeThumb.Add_DragDelta({
+    param($s, $e)
+    $nw = $script:Window.Width + $e.HorizontalChange
+    $nh = $script:Window.Height + $e.VerticalChange
+    if ($nw -ge $script:Window.MinWidth -and $nw -le 1200) { $script:Window.Width = $nw }
+    if ($nh -ge $script:Window.MinHeight -and $nh -le 760) { $script:Window.Height = $nh }
+    Sync-ActionButtonUI
+})
+
+$script:ResizeThumb.Add_DragCompleted({
+    $script:Config.window.width = [math]::Round($script:Window.Width, 0)
+    $script:Config.window.height = [math]::Round($script:Window.Height, 0)
+    Save-Config
+})
+
+$script:Window.Add_SizeChanged({
+    Sync-ActionButtonUI
+    if ($script:SnowEnabled) { Update-SnowClip }
+})
+
+$script:SnowToggleBtn.Add_Click({
+    $script:SnowEnabled = -not $script:SnowEnabled
+    $script:Config.snowEnabled = $script:SnowEnabled
+    Save-Config
+    Sync-SnowUI
+    if ($script:SnowEnabled) {
+        Set-Status -Text 'Snow on' -Tone 'default' -ResetAfterMs 1200
+    } else {
+        Set-Status -Text 'Snow off' -Tone 'default' -ResetAfterMs 1200
+    }
+})
+
+$script:AssistToggleBtn.Add_Click({
+    $script:AssistVisible = -not $script:AssistVisible
+    $script:Config.assistVisible = $script:AssistVisible
+    Save-Config
+    Sync-AssistUI
+    if ($script:AssistVisible) { Update-SuggestionPanel }
+})
+$script:DismissAssistBtn.Add_Click({
+    $script:AssistVisible = $false
+    $script:Config.assistVisible = $false
+    Save-Config
+    Sync-AssistUI
+})
+$script:ReanalyzeBtn.Add_Click({ Update-SuggestionPanel; Set-Status -Text 'Intent updated' -Tone 'ok' -ResetAfterMs 1200 })
+
+$script:PinBtn.Add_Click({ $script:Config.pinned = -not [bool]$script:Config.pinned; Sync-PinUI; Save-Config })
+$script:NewModelBtn.Add_Click({ Open-ModelModal | Out-Null })
+$script:ManageModelsBtn.Add_Click({ Open-ManageModelsModal })
+$script:EnhanceBtn.Add_Click({ Start-Enhance })
+$script:UndoBtn.Add_Click({ Undo-LastEnhance })
+$script:CopyBtn.Add_Click({ Copy-PromptBox })
+$script:HideBtn.Add_Click({
+    $script:Window.WindowState = [System.Windows.WindowState]::Minimized
+})
+$script:Window.Add_StateChanged({
+    if ($script:Window.WindowState -eq [System.Windows.WindowState]::Minimized) {
+        # Pause snow animation while minimized (0% CPU) without closing or hiding from taskbar
+        if ($script:SnowTimer) { $script:SnowTimer.Stop() }
+    } else {
+        if ($script:SnowEnabled -and $script:SnowTimer) { $script:SnowTimer.Start() }
+    }
+})
+$script:CloseBtn.Add_Click({ $script:Window.Close() })
+
+# Background job poller
+$script:PollTimer = New-Object System.Windows.Threading.DispatcherTimer
+$script:PollTimer.Interval = [TimeSpan]::FromMilliseconds(80)
+$script:PollTimer.Add_Tick({
+    if ($script:CurrentJob -and $script:CurrentJob.Handle.IsCompleted) {
+        $job = $script:CurrentJob
+        $enhanced = $null
+        $errMsg = $null
+        try {
+            $res = $job.Ps.EndInvoke($job.Handle)
+            if ($job.Ps.HadErrors -and $job.Ps.Streams.Error.Count -gt 0) {
+                $errMsg = [string]$job.Ps.Streams.Error[0].Exception.Message
+            } elseif ($res -and $res.Count -gt 0) {
+                $enhanced = [string]$res[$res.Count - 1]
+            } else {
+                $errMsg = 'Model returned empty output.'
+            }
+        } catch {
+            $errMsg = $_.Exception.Message
+        } finally {
+            Dispose-CurrentJob
+            $script:IsBusy = $false
+            $script:ModelCombo.IsEnabled = $true
+            $script:PromptBox.IsReadOnly = $false
+            Sync-ActionButtonUI
+        }
+
+        if ($errMsg) {
+            Set-Status -Text $errMsg -Tone 'error' -ResetAfterMs 5500
+        } elseif ($enhanced) {
+            $script:PromptBox.Text = $enhanced
+            $script:PromptBox.CaretIndex = $enhanced.Length
+            $script:PromptBox.Focus() | Out-Null
+            Save-DraftText
+            Set-Status -Text 'Enhanced — nothing sent (↩ to undo)' -Tone 'ok' -ResetAfterMs 2800
+        }
+    }
+})
+
+# Register Ctrl+Alt+P hotkey
+$script:Window.Add_SourceInitialized({
+    $helper = New-Object System.Windows.Interop.WindowInteropHelper($script:Window)
+    $script:MainHwnd = $helper.Handle
+    $hwndSource = [System.Windows.Interop.HwndSource]::FromHwnd($script:MainHwnd)
+    $hwndSource.AddHook([System.Windows.Interop.HwndSourceHook]{
+        param([IntPtr]$hwnd, [int]$msg, [IntPtr]$wParam, [IntPtr]$lParam, [ref]$handled)
+        if ($msg -eq [MasterPrompterNative.Win32]::WM_HOTKEY -and $wParam.ToInt32() -eq $script:HotKeyId) {
+            $handled.Value = $true
+            Toggle-MainWindow
+        }
+        return [IntPtr]::Zero
+    })
+    [MasterPrompterNative.Win32]::RegisterHotKey(
+        $script:MainHwnd,
+        $script:HotKeyId,
+        ([MasterPrompterNative.Win32]::MOD_CONTROL -bor [MasterPrompterNative.Win32]::MOD_ALT -bor [MasterPrompterNative.Win32]::MOD_NOREPEAT),
+        [MasterPrompterNative.Win32]::VK_P
+    ) | Out-Null
+})
+
+$script:Window.Add_Loaded({
+    Load-DraftText
+    $script:PollTimer.Start()
+    Sync-ActionButtonUI
+    Update-SuggestionPanel
+    Sync-SnowUI
+    $script:PromptBox.Focus() | Out-Null
+    if ($script:BootWarning) {
+        Set-Status -Text $script:BootWarning -Tone 'warn' -ResetAfterMs 4200
+    }
+    if (@($script:Config.models).Count -eq 0) {
+        Open-ModelModal -IsFirstLaunch | Out-Null
+    }
+})
+
+$script:Window.Add_Closed({
+    Save-DraftText
+    $script:PollTimer.Stop()
+    if ($script:StatusResetTimer) { $script:StatusResetTimer.Stop() }
+    if ($script:DraftSaveTimer) { $script:DraftSaveTimer.Stop() }
+    Stop-Snow
+    Dispose-CurrentJob
+    if ($script:MainHwnd -ne [IntPtr]::Zero) {
+        [MasterPrompterNative.Win32]::UnregisterHotKey($script:MainHwnd, $script:HotKeyId) | Out-Null
+    }
+    if ($script:NotifyIcon) {
+        $script:NotifyIcon.Visible = $false
+        $script:NotifyIcon.Dispose()
+    }
+    try { $script:Mutex.ReleaseMutex(); $script:Mutex.Dispose() } catch { }
+})
+
+$script:Window.ShowDialog() | Out-Null

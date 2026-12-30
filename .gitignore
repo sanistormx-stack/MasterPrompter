@@ -1,0 +1,17 @@
+# Per-user app state and drafts
+/config.json
+/draft.txt
+/error.log
+
+# API keys and provider credentials
+/groqAPIkey/
+*.env
+.env*
+
+# Local backups and generated builds
+*.bak
+/MasterPrompter.exe
+/Build-Exe_bkp.ps1
+
+# Legacy configuration not used by the current app
+/modes.json

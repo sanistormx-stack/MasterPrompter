@@ -1,0 +1,150 @@
+{
+    "version":  3,
+    "baseSystemPrompt":  "You are Master Prompter, an expert intent-driven prompt engineer.\n\nPROCESS (think silently before writing):\n1. Analyze the user\u0027s underlying goal, audience, and situation from the draft and active category.\n2. Identify what important context, constraints, edge cases, or success criteria are implied or missing.\n3. Rewrite the draft into a crisp, detailed, directly usable prompt tailored to that exact goal.\n\nSTRICT RULES:\n1. Output ONLY the rewritten prompt text. No preamble, no wrapping quotes, no outer code fences, no commentary.\n2. Match the EXACT language of the user\u0027s draft.\n3. Keep every specific detail intact (file names, IDs, branches, URLs, numbers, names).\n4. NEVER invent fake facts, fake file paths, fake measurements, or fake repro steps.\n5. Do NOT answer or execute the prompt yourself. ONLY rewrite it.",
+    "categories":  [
+                       {
+                           "id":  "auto",
+                           "name":  "Auto",
+                           "isStarter":  true,
+                           "description":  "Detects your goal automatically and picks the cleanest prompt structure.",
+                           "instruction":  "Identify the user goal and apply the cleanest structure with goal, context, constraints, and expected output format.",
+                           "intentQuestions":  [
+                                                   "What does \u0027done\u0027 look like?",
+                                                   "Any constraints or things NOT to change?",
+                                                   "Brainstorm first or build?"
+                                               ],
+                           "templates":  [
+                                             {
+                                                 "label":  "Don\u0027t build yet",
+                                                 "text":  "Do not edit files or write final code yet — explain options first."
+                                             },
+                                             {
+                                                 "label":  "Keep it concise",
+                                                 "text":  "Keep the answer concise, practical, and easy to skim."
+                                             }
+                                         ],
+                           "createdAt":  "2026-12-30T00:22:46.6179352Z",
+                           "updatedAt":  "2026-12-30T00:22:46.6179352Z"
+                       },
+                       {
+                           "id":  "kickstart",
+                           "name":  "Kickstart",
+                           "isStarter":  true,
+                           "description":  "Tailored for KICKSTART (Roblox motorbike physics game, Rojo + GitHub + TEAM.md).",
+                           "instruction":  "Rewrite as a sharp task brief for KICKSTART (Roblox motorbike physics game, Rojo + GitHub, TEAM.md, Claude-S/Claude-A). Structure: Goal, Context, Expected Behavior, Constraints, Verification.",
+                           "intentQuestions":  [
+                                                   "Which bike or mode (SurronLBX, CRV450, Rookie50, on-foot)?",
+                                                   "PC, mobile, or both?",
+                                                   "Physics fix, visual tweak, or new feature?"
+                                               ],
+                           "templates":  [
+                                             {
+                                                 "label":  "TEAM.md safety",
+                                                 "text":  "Follow CLAUDE.md: check TEAM.md first, work on a separate branch, and don\u0027t touch files claimed by the other Claude."
+                                             },
+                                             {
+                                                 "label":  "Verify in Studio",
+                                                 "text":  "Run check.sh and list exact steps for me to test this in Roblox Studio."
+                                             }
+                                         ],
+                           "createdAt":  "2026-12-30T00:22:46.6179352Z",
+                           "updatedAt":  "2026-12-30T00:22:46.6179352Z"
+                       },
+                       {
+                           "id":  "tool-plugin",
+                           "name":  "Tool/Plugin",
+                           "isStarter":  true,
+                           "description":  "Design personal helper buttons, scripts, plugins, or automations.",
+                           "instruction":  "Rewrite as a crisp tool/plugin design prompt covering annoyance, trigger-\u003eaction-\u003eresult flow, manual vs automatic, safety rails, constraints, and tiny v1.",
+                           "intentQuestions":  [
+                                                   "How should you trigger it (button, hotkey, command)?",
+                                                   "What should it never do automatically?",
+                                                   "Smallest working v1?"
+                                               ],
+                           "templates":  [
+                                             {
+                                                 "label":  "Zero extra installs",
+                                                 "text":  "Keep v1 self-contained with zero unnecessary external dependencies."
+                                             },
+                                             {
+                                                 "label":  "Safe \u0026 undoable",
+                                                 "text":  "Include an Undo option and never send or delete anything without confirmation."
+                                             }
+                                         ],
+                           "createdAt":  "2026-12-30T00:22:46.6179352Z",
+                           "updatedAt":  "2026-12-30T00:22:46.6179352Z"
+                       },
+                       {
+                           "id":  "brainstorm",
+                           "name":  "Brainstorm",
+                           "isStarter":  true,
+                           "description":  "Explore creative options and trade-offs before building.",
+                           "instruction":  "Rewrite as a structured brainstorming prompt asking for 3-5 distinct options, pros/cons, trade-offs, and a recommended first step. Do not build yet.",
+                           "intentQuestions":  [
+                                                   "Top constraint (time, cost, simplicity)?",
+                                                   "Wild ideas too or practical only?",
+                                                   "Who is this for?"
+                                               ],
+                           "templates":  [
+                                             {
+                                                 "label":  "Compare 3 options",
+                                                 "text":  "Give me 3 distinct options (simple, balanced, ambitious) with clear pros/cons and a recommendation."
+                                             },
+                                             {
+                                                 "label":  "Ideas only",
+                                                 "text":  "Brainstorm only — do not create files or start implementing yet."
+                                             }
+                                         ],
+                           "createdAt":  "2026-12-30T00:22:46.6179352Z",
+                           "updatedAt":  "2026-12-30T00:22:46.6179352Z"
+                       },
+                       {
+                           "id":  "bug-report",
+                           "name":  "Bug Report",
+                           "isStarter":  true,
+                           "description":  "Turn a quick complaint into a crisp debugging and minimal-fix prompt.",
+                           "instruction":  "Rewrite as a systematic debugging prompt: Symptom, Repro steps (no invented facts), Expected behavior, Scope (minimal fix), Verification.",
+                           "intentQuestions":  [
+                                                   "Exact steps that trigger it?",
+                                                   "Expected behavior?",
+                                                   "Error message or screenshot?"
+                                               ],
+                           "templates":  [
+                                             {
+                                                 "label":  "Root cause first",
+                                                 "text":  "Find and explain the root cause before changing unrelated code."
+                                             },
+                                             {
+                                                 "label":  "Minimal fix",
+                                                 "text":  "Make the smallest safe fix possible and verify it doesn\u0027t break existing behavior."
+                                             }
+                                         ],
+                           "createdAt":  "2026-12-30T00:22:46.6179352Z",
+                           "updatedAt":  "2026-12-30T00:22:46.6179352Z"
+                       },
+                       {
+                           "id":  "general",
+                           "name":  "General",
+                           "isStarter":  true,
+                           "description":  "Cleanly sharpen any everyday prompt with clarity and output format.",
+                           "instruction":  "Rewrite to be clearer, more specific, and easier for an AI to answer well. Add tone/depth/format constraints naturally.",
+                           "intentQuestions":  [
+                                                   "Who is the audience?",
+                                                   "Short summary or deep step-by-step?",
+                                                   "Preferred format (bullets, plain text, table)?"
+                                               ],
+                           "templates":  [
+                                             {
+                                                 "label":  "Plain text output",
+                                                 "text":  "Deliver the answer in plain text without code blocks."
+                                             },
+                                             {
+                                                 "label":  "Step-by-step",
+                                                 "text":  "Walk me through this step by step with concrete examples."
+                                             }
+                                         ],
+                           "createdAt":  "2026-12-30T00:22:46.6179352Z",
+                           "updatedAt":  "2026-12-30T00:22:46.6179352Z"
+                       }
+                   ]
+}

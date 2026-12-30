@@ -2,18 +2,19 @@
 
 Master Prompter is a small Windows prompt composer. Write a rough request, choose a category, and let a connected AI model turn it into a clearer prompt. The result stays in the editor until you choose to use it.
 
-## Start in two steps
+## Download and start
 
-1. Download or clone this repository to a folder you can write to.
-2. Double-click `Launch-MasterPrompter.vbs`.
+1. Open the [latest release](https://github.com/sanistormx-stack/MasterPrompter/releases/latest).
+2. Download `MasterPrompter-v3.0.0.exe` and save it in a folder you can write to.
+3. Double-click the downloaded file.
 
-No installer or extra PowerShell modules are needed to run the source version. The app requires Windows 10 or 11 and the built-in Windows PowerShell 5.1. On first launch, follow the app's **Add Model** steps and enter your provider's API key. The key is encrypted locally with Windows DPAPI. Ollama can be used without a cloud API key when an Ollama service is available on your PC.
+No separate build, installer, or PowerShell module is needed. The app requires Windows 10 or 11. On first launch, follow the app's **Add Model** steps and enter your provider's API key. The key is encrypted locally with Windows DPAPI. Ollama can be used without a cloud API key when an Ollama service is available on your PC.
 
-If Windows shows a downloaded-file warning, review the source and use the Windows file properties to unblock the files before launching.
+This release is not code-signed, so Windows may show a publisher or SmartScreen warning when you first run it. You can also review the source code in this repository.
 
-## Build an executable (optional)
+## Run from source or build (optional)
 
-The source version is the simplest way to run the app. To create `MasterPrompter.exe`, open PowerShell in this folder and run:
+If you prefer to run the PowerShell source, clone or download this repository and double-click `Launch-MasterPrompter.vbs`. To build the executable yourself, open PowerShell in the repository folder and run:
 
 ```powershell
 Set-ExecutionPolicy -Scope Process Bypass

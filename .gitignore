@@ -10,7 +10,7 @@
 
 # Local backups and generated builds
 *.bak
-/MasterPrompter.exe
+/*.exe
 /Build-Exe_bkp.ps1
 
 # Legacy configuration not used by the current app

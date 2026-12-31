@@ -3053,7 +3053,7 @@ function Copy-SelectionFromApp {
     $backup = New-Object System.Windows.Forms.DataObject
     try {
         $old = [System.Windows.Forms.Clipboard]::GetDataObject()
-        $formats = if ($old) { @($old.GetFormats($false)) } else { @() }
+        $formats = @(if ($old) { $old.GetFormats($false) })
         foreach ($format in $formats) {
             try { $data = $old.GetData($format, $false); if ($null -ne $data) { $backup.SetData($format, $false, $data) } } catch { }
         }

@@ -48,7 +48,7 @@ function Save-Screenshot([string]$Name) {
 # Opens another program, presses Rephrase from Other App and returns the text it picked up
 function Get-PickedUpText([string]$Kind) {
     $script:PromptBox.Text = 'my draft'
-    $child = Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList '-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSScriptRoot\Source-Window.ps1`"", $Kind
+    $child = Start-Process powershell -PassThru -ArgumentList '-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSScriptRoot\Source-Window.ps1`"", $Kind
     try {
         for ($i = 0; $i -lt 100; $i++) {
             Wait-Ui 100
@@ -57,7 +57,10 @@ function Get-PickedUpText([string]$Kind) {
         }
         Wait-Ui 500
         Start-ExternalRephrase; Wait-Job
-        if ($script:PromptBox.Text -ne 'result') { return '' }
+        if ($script:PromptBox.Text -ne 'result') {
+            Write-Host "  $Kind window: $($script:StatusHint.Text)"
+            return ''
+        }
         return [string]$script:Received.Text
     } finally { $child.Kill(); $child.WaitForExit() }
 }
@@ -110,8 +113,25 @@ try {
     Undo-LastEnhance
     Check 'undo restores cleared text' ($script:PromptBox.Text -eq 'result')
 
+    # Layout and pin button
+    foreach ($size in @(720, 500), @(800, 540)) {
+        $script:Window.Width = $size[0]; $script:Window.Height = $size[1]; Wait-Ui 300
+        foreach ($name in 'CategoryCombo', 'ModelCombo', 'NewModelBtn', 'UndoBtn', 'CopyBtn', 'RephraseBtn', 'ExternalRephraseBtn', 'EnhanceBtn', 'ClearBtn') {
+            $control = $script:Window.FindName($name)
+            $clip = [System.Windows.Controls.Primitives.LayoutInformation]::GetLayoutClip($control)
+            Check "$name is not cut off at $($size -join 'x')" ($null -eq $clip)
+        }
+        Save-Screenshot "pinned-$($size -join 'x')"
+    }
+    $script:Config.pinned = $true; Sync-PinUI
+    Check 'pinned is green' ($script:PinBtn.Foreground.Color.ToString() -eq '#FF59D6A0')
+    $script:Config.pinned = $false; Sync-PinUI
+    Check 'not pinned is red' ($script:PinBtn.Foreground.Color.ToString() -eq '#FFF87171')
+    Wait-Ui 100
+    Save-Screenshot 'not-pinned'
+
     # Rephrase from Other App. The stubbed model records the text and the task it was given.
-    $script:Received = [hashtable]::Synchronized(@{})
+    $script:Received = [hashtable]::Synchronized(@{ Text = ''; Task = '' })
     [AppDomain]::CurrentDomain.SetData('MpReceived', $script:Received)
     $script:CallAiScript = {
         param($Provider, $ApiKey, $Model, $BaseUrl, $Temperature, $MaxTokens, $SystemPrompt, $UserText, $Task)
@@ -129,23 +149,6 @@ try {
     Check 'clipboard is restored' ([System.Windows.Forms.Clipboard]::GetText() -eq 'my clipboard')
     Check 'password field is not read' ((Get-PickedUpText 'password') -eq '')
     Check 'draft is kept when nothing is found' ($script:PromptBox.Text -eq 'my draft')
-
-    # Layout and pin button
-    foreach ($size in @(720, 500), @(800, 540)) {
-        $script:Window.Width = $size[0]; $script:Window.Height = $size[1]; Wait-Ui 300
-        foreach ($name in 'CategoryCombo', 'ModelCombo', 'NewModelBtn', 'UndoBtn', 'CopyBtn', 'RephraseBtn', 'ExternalRephraseBtn', 'EnhanceBtn', 'ClearBtn') {
-            $control = $script:Window.FindName($name)
-            $clip = [System.Windows.Controls.Primitives.LayoutInformation]::GetLayoutClip($control)
-            Check "$name is not cut off at $($size -join 'x')" ($null -eq $clip)
-        }
-        Save-Screenshot "pinned-$($size -join 'x')"
-    }
-    $script:Config.pinned = $true; Sync-PinUI
-    Check 'pinned is green' ($script:PinBtn.Foreground.Color.ToString() -eq '#FF59D6A0')
-    $script:Config.pinned = $false; Sync-PinUI
-    Check 'not pinned is red' ($script:PinBtn.Foreground.Color.ToString() -eq '#FFF87171')
-    Wait-Ui 100
-    Save-Screenshot 'not-pinned'
 
     # Press animations
     foreach ($name in 'CopyBtn', 'UndoBtn', 'RedoBtn', 'ClearBtn', 'RephraseBtn', 'ExternalRephraseBtn', 'NewModelBtn', 'EnhanceBtn') {

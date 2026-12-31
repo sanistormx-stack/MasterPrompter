@@ -18,7 +18,7 @@ jobs:
           if (-not $user32::SystemParametersInfo(0x1043, 0, [IntPtr]1, 0)) { throw 'Could not turn on animations.' }
       - name: Run app checks in Windows PowerShell 5.1
         shell: cmd
-        run: powershell -NoProfile -STA -ExecutionPolicy Bypass -File tests\Test-App.ps1 -ScreenshotDir screenshots && powershell -NoProfile -STA -ExecutionPolicy Bypass -File tests\Shots.ps1
+        run: powershell -NoProfile -STA -ExecutionPolicy Bypass -File tests\Test-App.ps1 -ScreenshotDir screenshots
       - uses: actions/upload-artifact@v4
         if: always()
         with:

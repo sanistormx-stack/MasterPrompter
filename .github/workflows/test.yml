@@ -43,3 +43,15 @@ jobs:
       - name: Start the exe and answer its taskbar question
         shell: cmd
         run: powershell -NoProfile -STA -ExecutionPolicy Bypass -File tests\Test-Exe.ps1
+      - name: Temporary pin diagnosis
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          Write-Host "DIAG os $([Environment]::OSVersion.Version) $((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').ProductName) $((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').UBR)"
+          Add-Type -AssemblyName System.Runtime.WindowsRuntime
+          try { $m = [Windows.UI.Shell.TaskbarManager, Windows.UI.Shell, ContentType = WindowsRuntime]::GetDefault(); Write-Host "DIAG manager [$m] null=$($null -eq $m)" } catch { Write-Host "DIAG getdefault $($_.Exception.GetBaseException())" }
+          try { Write-Host "DIAG supported=$($m.IsSupported) allowed=$($m.IsPinningAllowed)" } catch { Write-Host "DIAG allowed $($_.Exception.GetBaseException().Message)" }
+          $m | Get-Member | ForEach-Object { Write-Host "DIAG member $($_.Name)" }
+          try { $op = $m.RequestPinCurrentAppAsync(); Write-Host "DIAG op $($op.GetType().FullName)" 
+            $asTask = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' } | Select-Object -First 1
+            $t = $asTask.MakeGenericMethod([bool]).Invoke($null, @($op)); $null = $t.Wait(5000); Write-Host "DIAG task $($t.Status) $($t.Result)" } catch { Write-Host "DIAG request $($_.Exception.GetBaseException().Message)" }

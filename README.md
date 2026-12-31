@@ -36,6 +36,26 @@ The build script installs the `ps2exe` PowerShell module for the current user if
 - Per-model settings and connection checks
 - Local draft saving, always-on-top mode, and the `Ctrl+Alt+P` show/hide hotkey
 
+## Interface updates
+
+The WPF desktop interface now has a more compact navy and indigo layout, rounded controls, and animated hover and press feedback. The decorative “Prompt Studio” label is removed. The prompt editor uses eased scrolling, and the Assist panel fades and scales as it opens or closes.
+
+The main action shows a `Processing...` state while a rewrite is running. **Rephrase** gives a separate action that asks the connected model to preserve the draft's meaning and wording while improving clarity; when the goal is ambiguous, the prompt tells the model to ask one short clarification question. The text editor retains its caret and selection after a result is inserted. **Clear all** asks `Are you sure you want to delete all text?`; cancelling keeps the draft, while confirming clears it and enables Undo.
+
+These are native Windows Presentation Foundation (WPF) controls in the existing PowerShell app. No web files or new dependencies are required.
+
+### Manual interaction check
+
+Run the app and check the following:
+
+1. Type a multiline draft and scroll inside the editor with the mouse wheel; the editor should ease toward the new position.
+2. Move the pointer over the footer buttons and press one to see the hover and pressed states.
+3. Choose **Clear all**, verify the confirmation wording, then choose **No** and confirm the draft remains. Repeat and choose **Yes** to check clearing and Undo.
+4. Choose **Rephrase** with a connected provider and verify the busy indicator, updated text, and Undo. For an ambiguous draft, the model may return a clarification question in the editor.
+5. Choose **Master Prompter** to check the same busy feedback on the normal enhance flow.
+
+The generated preview executable is named `MasterPrompter-preview.exe` so it can be opened beside the existing release executable. The GitHub release remains unchanged until a new version is published.
+
 ## Local files and privacy
 
 The app creates `config.json`, `draft.txt`, and `error.log` beside the program. These files are specific to your computer and are excluded from Git. `config.json` contains locally encrypted API keys; DPAPI-encrypted keys only work for the same Windows account on the same PC. Add a provider key inside the app rather than putting it in a file or committing it to GitHub.

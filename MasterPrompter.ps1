@@ -13,6 +13,7 @@ Add-Type -AssemblyName WindowsBase
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Security
+Add-Type -AssemblyName Microsoft.VisualBasic
 
 # Single instance guard
 $script:Mutex = New-Object System.Threading.Mutex($false, 'Local\MasterPrompter_Composer_v3')
@@ -73,6 +74,7 @@ $script:Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 # Runtime state
 $script:MainHwnd = [IntPtr]::Zero
 $script:UndoStack = New-Object System.Collections.Generic.Stack[string]
+$script:RedoStack = New-Object System.Collections.Generic.Stack[string]
 $script:IsBusy = $false
 $script:CurrentJob = $null
 $script:CurrentRunspace = $null
@@ -88,6 +90,15 @@ $script:SnowFlakes = New-Object System.Collections.Generic.List[object]
 $script:SnowRng = New-Object System.Random
 $script:SnowPhase = 0.0
 $script:BootWarning = ''
+$script:PromptScrollViewer = $null
+$script:PromptScrollTarget = 0.0
+$script:PromptScrollTimer = $null
+$script:AssistHideTimer = $null
+$script:EnhanceMode = 'enhance'
+$script:EnhanceCaretIndex = 0
+$script:EnhanceSelectionStart = 0
+$script:EnhanceSelectionLength = 0
+$script:ExternalSourceApp = ''
 
 # Active modal UI registries (kept on $script: so PS 5.1 event handlers never lose scope)
 $script:ModelModalUI = $null
@@ -353,8 +364,8 @@ function Get-DefaultConfig {
         window           = [ordered]@{
             left   = $null
             top    = $null
-            width  = 690
-            height = 285
+            width  = 760
+            height = 500
         }
         models           = @()
     }
@@ -827,6 +838,19 @@ function Build-SystemPrompt {
     return "$($script:CategoriesData.baseSystemPrompt)`n`nACTIVE CATEGORY ($($Category.name)):`n$($Category.instruction)"
 }
 
+function Build-RephraseSystemPrompt {
+    param([string]$SourceApp = '')
+    $sourceContext = if ($SourceApp) { "`n`nSOURCE APPLICATION CONTEXT: The user identified the source application as '$SourceApp'. Use that only to interpret terminology; do not claim access to the application or its other contents." } else { '' }
+    $base = @'
+You are a careful rephrasing assistant.
+
+Rewrite the supplied text more clearly while preserving its original meaning, language, tone, names, figures, constraints, and level of detail. Do not answer or carry out the text's request, add facts, or expand it into a different task.
+
+If the intended meaning or a key reference is too ambiguous to rephrase confidently, do not guess. Output one short clarifying question instead. Otherwise output only the rephrased text. Never include a preamble, explanation, quotes, or code fence.
+'@
+    return ($base + $sourceContext)
+}
+
 # Shared dark modal XAML resource block helper
 $script:SharedDarkStyles = @'
         <Style TargetType="TextBlock">
@@ -887,7 +911,9 @@ $script:SharedDarkStyles = @'
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
                         <Border x:Name="Bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
-                                BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="8" Padding="{TemplateBinding Padding}">
+                                BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="8" Padding="{TemplateBinding Padding}"
+                                RenderTransformOrigin="0.5,0.5">
+                            <Border.RenderTransform><ScaleTransform ScaleX="1" ScaleY="1"/></Border.RenderTransform>
                             <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
                         </Border>
                         <ControlTemplate.Triggers>
@@ -1069,10 +1095,10 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Master Prompter"
-        Width="690"
-        Height="285"
-        MinWidth="460"
-        MinHeight="170"
+        Width="800"
+        Height="540"
+        MinWidth="720"
+        MinHeight="500"
         WindowStyle="None"
         AllowsTransparency="True"
         Background="Transparent"
@@ -1108,7 +1134,7 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
 
         <Style x:Key="GhostIconBtn" TargetType="Button">
             <Setter Property="Background" Value="Transparent"/>
-            <Setter Property="Foreground" Value="#8E939E"/>
+            <Setter Property="Foreground" Value="#8992A6"/>
             <Setter Property="BorderThickness" Value="0"/>
             <Setter Property="Cursor" Value="Hand"/>
             <Setter Property="Height" Value="25"/>
@@ -1118,13 +1144,27 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
-                        <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="6" Padding="{TemplateBinding Padding}">
+                        <Border x:Name="Bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="8" Padding="{TemplateBinding Padding}">
                             <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="Bd" Property="Background" Value="#2A2C32"/>
-                                <Setter Property="Foreground" Value="#ECEEF2"/>
+                                <Trigger.EnterActions>
+                                    <BeginStoryboard>
+                                        <Storyboard>
+                                            <ColorAnimation Storyboard.TargetName="Bd" Storyboard.TargetProperty="(Border.Background).(SolidColorBrush.Color)" To="#FF252C3A" Duration="0:0:0.2"/>
+                                        </Storyboard>
+                                    </BeginStoryboard>
+                                </Trigger.EnterActions>
+                                <Trigger.ExitActions>
+                                    <BeginStoryboard>
+                                        <Storyboard>
+                                            <ColorAnimation Storyboard.TargetName="Bd" Storyboard.TargetProperty="(Border.Background).(SolidColorBrush.Color)" To="#00FFFFFF" Duration="0:0:0.2"/>
+                                        </Storyboard>
+                                    </BeginStoryboard>
+                                </Trigger.ExitActions>
+                                <Setter Property="Foreground" Value="#F2F5FF"/>
                             </Trigger>
                             <Trigger Property="IsEnabled" Value="False">
                                 <Setter Property="Opacity" Value="0.32"/>
@@ -1136,9 +1176,9 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
         </Style>
 
         <Style x:Key="PillBtn" TargetType="Button">
-            <Setter Property="Background" Value="#25272C"/>
-            <Setter Property="Foreground" Value="#D4D7DF"/>
-            <Setter Property="BorderBrush" Value="#33363E"/>
+            <Setter Property="Background" Value="#171D28"/>
+            <Setter Property="Foreground" Value="#D8DFF0"/>
+            <Setter Property="BorderBrush" Value="#2B3547"/>
             <Setter Property="BorderThickness" Value="1"/>
             <Setter Property="Cursor" Value="Hand"/>
             <Setter Property="Height" Value="30"/>
@@ -1153,9 +1193,49 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="Bd" Property="Background" Value="#2E3138"/>
-                                <Setter TargetName="Bd" Property="BorderBrush" Value="#434752"/>
+                                <Trigger.EnterActions>
+                                    <BeginStoryboard>
+                                        <Storyboard>
+                                            <ColorAnimation Storyboard.TargetName="Bd" Storyboard.TargetProperty="(Border.Background).(SolidColorBrush.Color)" To="#FF242D40" Duration="0:0:0.2"/>
+                                            <ColorAnimation Storyboard.TargetName="Bd" Storyboard.TargetProperty="(Border.BorderBrush).(SolidColorBrush.Color)" To="#FF3B4B68" Duration="0:0:0.2"/>
+                                        </Storyboard>
+                                    </BeginStoryboard>
+                                </Trigger.EnterActions>
+                                <Trigger.ExitActions>
+                                    <BeginStoryboard>
+                                        <Storyboard>
+                                            <ColorAnimation Storyboard.TargetName="Bd" Storyboard.TargetProperty="(Border.Background).(SolidColorBrush.Color)" To="#FF171D28" Duration="0:0:0.2"/>
+                                            <ColorAnimation Storyboard.TargetName="Bd" Storyboard.TargetProperty="(Border.BorderBrush).(SolidColorBrush.Color)" To="#FF2B3547" Duration="0:0:0.2"/>
+                                        </Storyboard>
+                                    </BeginStoryboard>
+                                </Trigger.ExitActions>
                                 <Setter Property="Foreground" Value="#FFFFFF"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#303D58"/>
+                                <Setter TargetName="Bd" Property="Effect">
+                                    <Setter.Value><DropShadowEffect BlurRadius="5" ShadowDepth="0" Opacity="0.12" Color="#667CFF"/></Setter.Value>
+                                </Setter>
+                                <Trigger.EnterActions>
+                                    <BeginStoryboard>
+                                        <Storyboard>
+                                            <DoubleAnimation Storyboard.TargetName="Bd" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)" To="0.965" Duration="0:0:0.07"/>
+                                            <DoubleAnimation Storyboard.TargetName="Bd" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)" To="0.965" Duration="0:0:0.07"/>
+                                        </Storyboard>
+                                    </BeginStoryboard>
+                                </Trigger.EnterActions>
+                                <Trigger.ExitActions>
+                                    <BeginStoryboard>
+                                        <Storyboard>
+                                            <DoubleAnimation Storyboard.TargetName="Bd" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)" To="1" Duration="0:0:0.12"/>
+                                            <DoubleAnimation Storyboard.TargetName="Bd" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)" To="1" Duration="0:0:0.12"/>
+                                        </Storyboard>
+                                    </BeginStoryboard>
+                                </Trigger.ExitActions>
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="#91A2FF"/>
+                                <Setter TargetName="Bd" Property="BorderThickness" Value="1.5"/>
                             </Trigger>
                             <Trigger Property="IsEnabled" Value="False">
                                 <Setter Property="Opacity" Value="0.35"/>
@@ -1167,25 +1247,57 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
         </Style>
 
         <Style x:Key="SendBtn" TargetType="Button">
-            <Setter Property="Background" Value="#ECEEF2"/>
-            <Setter Property="Foreground" Value="#141518"/>
+            <Setter Property="Background" Value="#7186FF"/>
+            <Setter Property="Foreground" Value="#FFFFFF"/>
             <Setter Property="BorderThickness" Value="0"/>
             <Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="Height" Value="30"/>
-            <Setter Property="Padding" Value="13,0"/>
-            <Setter Property="FontSize" Value="12.5"/>
+            <Setter Property="Height" Value="38"/>
+            <Setter Property="MinWidth" Value="154"/>
+            <Setter Property="Padding" Value="16,0"/>
+            <Setter Property="FontSize" Value="13"/>
             <Setter Property="FontWeight" Value="SemiBold"/>
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
-                        <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="9" Padding="{TemplateBinding Padding}">
+                        <Border x:Name="Bd" Background="{TemplateBinding Background}" BorderBrush="#B7C3FF" BorderThickness="0" CornerRadius="11" Padding="{TemplateBinding Padding}"
+                                RenderTransformOrigin="0.5,0.5">
+                            <Border.RenderTransform><ScaleTransform ScaleX="1" ScaleY="1"/></Border.RenderTransform>
+                            <Border.Effect>
+                                <DropShadowEffect BlurRadius="14" ShadowDepth="2" Opacity="0.24" Color="#667CFF"/>
+                            </Border.Effect>
                             <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
                         </Border>
                         <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="#FFFFFF"/></Trigger>
-                            <Trigger Property="IsPressed" Value="True"><Setter TargetName="Bd" Property="Background" Value="#CFD3DC"/></Trigger>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Trigger.EnterActions>
+                                    <BeginStoryboard>
+                                        <Storyboard>
+                                            <ColorAnimation Storyboard.TargetName="Bd" Storyboard.TargetProperty="(Border.Background).(SolidColorBrush.Color)" To="#FF8798FF" Duration="0:0:0.2"/>
+                                        </Storyboard>
+                                    </BeginStoryboard>
+                                </Trigger.EnterActions>
+                                <Trigger.ExitActions>
+                                    <BeginStoryboard>
+                                        <Storyboard>
+                                            <ColorAnimation Storyboard.TargetName="Bd" Storyboard.TargetProperty="(Border.Background).(SolidColorBrush.Color)" To="#FF7186FF" Duration="0:0:0.2"/>
+                                        </Storyboard>
+                                    </BeginStoryboard>
+                                </Trigger.ExitActions>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#566DEB"/>
+                                <Trigger.EnterActions><BeginStoryboard><Storyboard>
+                                    <DoubleAnimation Storyboard.TargetName="Bd" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)" To="0.965" Duration="0:0:0.07"/>
+                                    <DoubleAnimation Storyboard.TargetName="Bd" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)" To="0.965" Duration="0:0:0.07"/>
+                                </Storyboard></BeginStoryboard></Trigger.EnterActions>
+                                <Trigger.ExitActions><BeginStoryboard><Storyboard>
+                                    <DoubleAnimation Storyboard.TargetName="Bd" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)" To="1" Duration="0:0:0.12"/>
+                                    <DoubleAnimation Storyboard.TargetName="Bd" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)" To="1" Duration="0:0:0.12"/>
+                                </Storyboard></BeginStoryboard></Trigger.ExitActions>
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Bd" Property="BorderThickness" Value="2"/></Trigger>
                             <Trigger Property="IsEnabled" Value="False">
-                                <Setter TargetName="Bd" Property="Background" Value="#32353D"/>
+                                <Setter TargetName="Bd" Property="Background" Value="#30394A"/>
                                 <Setter Property="Foreground" Value="#9CA1AE"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
@@ -1196,11 +1308,11 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
 
         <Style x:Key="PickerCombo" TargetType="ComboBox">
             <Setter Property="Foreground" Value="#D6D9E0"/>
-            <Setter Property="Background" Value="#25272C"/>
-            <Setter Property="BorderBrush" Value="#33363E"/>
+            <Setter Property="Background" Value="#171D28"/>
+            <Setter Property="BorderBrush" Value="#2B3547"/>
             <Setter Property="BorderThickness" Value="1"/>
-            <Setter Property="Height" Value="30"/>
-            <Setter Property="FontSize" Value="11.5"/>
+            <Setter Property="Height" Value="36"/>
+            <Setter Property="FontSize" Value="12"/>
             <Setter Property="Cursor" Value="Hand"/>
             <Setter Property="Template">
                 <Setter.Value>
@@ -1209,22 +1321,22 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
                             <ToggleButton Focusable="False" IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}" ClickMode="Press">
                                 <ToggleButton.Template>
                                     <ControlTemplate TargetType="ToggleButton">
-                                        <Border x:Name="Bd" Background="#25272C" BorderBrush="#33363E" BorderThickness="1" CornerRadius="8" Padding="9,0,22,0">
-                                            <TextBlock Text="▾" Foreground="#888D99" FontSize="10" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,-14,0"/>
+                                        <Border x:Name="Bd" Background="#171D28" BorderBrush="#2B3547" BorderThickness="1" CornerRadius="10" Padding="11,0,24,0">
+                                            <TextBlock Text="▾" Foreground="#8C9BB8" FontSize="10" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,-15,0"/>
                                         </Border>
                                         <ControlTemplate.Triggers>
                                             <Trigger Property="IsMouseOver" Value="True">
-                                                <Setter TargetName="Bd" Property="Background" Value="#2D3036"/>
-                                                <Setter TargetName="Bd" Property="BorderBrush" Value="#434752"/>
+                                                <Setter TargetName="Bd" Property="Background" Value="#202A3A"/>
+                                                <Setter TargetName="Bd" Property="BorderBrush" Value="#405171"/>
                                             </Trigger>
                                         </ControlTemplate.Triggers>
                                     </ControlTemplate>
                                 </ToggleButton.Template>
                             </ToggleButton>
                             <ContentPresenter IsHitTestVisible="False" Content="{TemplateBinding SelectionBoxItem}"
-                                              Margin="9,0,22,0" VerticalAlignment="Center" HorizontalAlignment="Left"/>
+                                              Margin="11,0,24,0" VerticalAlignment="Center" HorizontalAlignment="Left"/>
                             <Popup IsOpen="{TemplateBinding IsDropDownOpen}" Placement="Top" AllowsTransparency="True" Focusable="False" PopupAnimation="Fade">
-                                <Border Background="#1B1C20" BorderBrush="#343740" BorderThickness="1" CornerRadius="10" Margin="0,0,0,6" Padding="4" MinWidth="185">
+                                <Border Background="#141A25" BorderBrush="#34415A" BorderThickness="1" CornerRadius="12" Margin="0,0,0,6" Padding="5" MinWidth="185">
                                     <Border.Effect>
                                         <DropShadowEffect BlurRadius="16" ShadowDepth="3" Opacity="0.5" Color="#000000"/>
                                     </Border.Effect>
@@ -1253,7 +1365,7 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
                                     </Border>
                                     <ControlTemplate.Triggers>
                                         <Trigger Property="IsHighlighted" Value="True"><Setter TargetName="ItemBd" Property="Background" Value="#2C2F36"/></Trigger>
-                                        <Trigger Property="IsSelected" Value="True"><Setter TargetName="ItemBd" Property="Background" Value="#363A43"/><Setter Property="Foreground" Value="#FFFFFF"/></Trigger>
+                                        <Trigger Property="IsSelected" Value="True"><Setter TargetName="ItemBd" Property="Background" Value="#2B3650"/><Setter Property="Foreground" Value="#FFFFFF"/></Trigger>
                                     </ControlTemplate.Triggers>
                                 </ControlTemplate>
                             </Setter.Value>
@@ -1264,9 +1376,9 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
         </Style>
 
         <Style x:Key="ChipBtn" TargetType="Button">
-            <Setter Property="Background" Value="#23252B"/>
-            <Setter Property="Foreground" Value="#BFC4D0"/>
-            <Setter Property="BorderBrush" Value="#30333B"/>
+            <Setter Property="Background" Value="#19212E"/>
+            <Setter Property="Foreground" Value="#C5CFE3"/>
+            <Setter Property="BorderBrush" Value="#2D3A50"/>
             <Setter Property="BorderThickness" Value="1"/>
             <Setter Property="Padding" Value="8,3"/>
             <Setter Property="Margin" Value="0,3,5,0"/>
@@ -1281,8 +1393,28 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="Bd" Property="Background" Value="#2D3038"/>
+                                <Trigger.EnterActions>
+                                    <BeginStoryboard>
+                                        <Storyboard>
+                                            <ColorAnimation Storyboard.TargetName="Bd" Storyboard.TargetProperty="(Border.Background).(SolidColorBrush.Color)" To="#FF25334A" Duration="0:0:0.2"/>
+                                            <ColorAnimation Storyboard.TargetName="Bd" Storyboard.TargetProperty="(Border.BorderBrush).(SolidColorBrush.Color)" To="#FF465A7C" Duration="0:0:0.2"/>
+                                        </Storyboard>
+                                    </BeginStoryboard>
+                                </Trigger.EnterActions>
+                                <Trigger.ExitActions>
+                                    <BeginStoryboard>
+                                        <Storyboard>
+                                            <ColorAnimation Storyboard.TargetName="Bd" Storyboard.TargetProperty="(Border.Background).(SolidColorBrush.Color)" To="#FF19212E" Duration="0:0:0.2"/>
+                                            <ColorAnimation Storyboard.TargetName="Bd" Storyboard.TargetProperty="(Border.BorderBrush).(SolidColorBrush.Color)" To="#FF2D3A50" Duration="0:0:0.2"/>
+                                        </Storyboard>
+                                    </BeginStoryboard>
+                                </Trigger.ExitActions>
                                 <Setter Property="Foreground" Value="#FFFFFF"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True"><Setter TargetName="Bd" Property="Background" Value="#18243A"/></Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="#91A2FF"/>
+                                <Setter TargetName="Bd" Property="BorderThickness" Value="2"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -1291,73 +1423,113 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
         </Style>
     </Window.Resources>
 
-    <Grid Margin="10">
-        <Border x:Name="CardBorder" Background="#F51C1D21" BorderBrush="#32353D" BorderThickness="1" CornerRadius="16">
+    <Grid Margin="12">
+        <Border x:Name="CardBorder" Background="#F6111621" BorderBrush="#2A3446" BorderThickness="1" CornerRadius="20">
             <Border.Effect>
-                <DropShadowEffect BlurRadius="22" ShadowDepth="4" Opacity="0.48" Color="#000000"/>
+                <DropShadowEffect BlurRadius="30" ShadowDepth="6" Opacity="0.58" Color="#000000"/>
             </Border.Effect>
 
             <Grid>
                 <Grid.RowDefinitions>
-                    <RowDefinition Height="32"/>
+                    <RowDefinition Height="56"/>
                     <RowDefinition Height="*"/>
                     <RowDefinition Height="Auto"/>
-                    <RowDefinition Height="Auto"/>
-                    <RowDefinition Height="46"/>
+                    <RowDefinition Height="104"/>
                 </Grid.RowDefinitions>
 
                 <!-- Header / Drag Strip -->
-                <Grid x:Name="HeaderBar" Grid.Row="0" Background="Transparent" Cursor="SizeAll">
+                <Grid x:Name="HeaderBar" Grid.Row="0" Background="Transparent" Cursor="SizeAll" Margin="4,2,4,0">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*"/>
                         <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
 
                     <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="14,0,0,0">
-                        <Border x:Name="StatusDot" Width="6" Height="6" CornerRadius="3" Background="#4ADE80" Margin="0,0,7,0" VerticalAlignment="Center"/>
-                        <TextBlock Text="Master Prompter" Foreground="#C8CCD6" FontSize="11.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
-                        <TextBlock x:Name="StatusHint" Text="" Foreground="#8E939E" FontSize="11" Margin="8,0,0,0" VerticalAlignment="Center"
-                                   TextTrimming="CharacterEllipsis" MaxWidth="360"/>
+                        <Border Width="32" Height="32" CornerRadius="11" Background="#263454" BorderBrush="#3A4B75" BorderThickness="1" VerticalAlignment="Center">
+                            <TextBlock Text="M" Foreground="#A9B8FF" FontSize="16" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <StackPanel VerticalAlignment="Center" Margin="11,0,0,0">
+                            <TextBlock Text="Master Prompter" Foreground="#F0F3FA" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                        </StackPanel>
+                        <Border Width="1" Height="25" Background="#293244" Margin="16,0,12,0" VerticalAlignment="Center"/>
+                        <Border x:Name="StatusDot" Width="7" Height="7" CornerRadius="4" Background="#59D6A0" Margin="0,0,7,0" VerticalAlignment="Center"/>
+                        <TextBlock x:Name="StatusHint" Text="" Foreground="#A5AFC2" FontSize="11" VerticalAlignment="Center"
+                                   TextTrimming="CharacterEllipsis" MaxWidth="220"/>
                     </StackPanel>
 
-                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,8,0">
-                        <Button x:Name="AssistToggleBtn" Style="{StaticResource GhostIconBtn}" Margin="0,0,2,0" ToolTip="Toggle Intent &amp; Suggestions panel">
-                            <TextBlock x:Name="AssistToggleLabel" Text="Assist" FontSize="10.5"/>
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,9,0">
+                        <Button x:Name="AssistToggleBtn" Style="{StaticResource GhostIconBtn}" Height="30" MinWidth="62" Margin="0,0,4,0" ToolTip="Toggle Intent &amp; Suggestions panel">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="✦" Foreground="#9BAAFF" FontSize="11" Margin="0,0,5,0"/>
+                                <TextBlock x:Name="AssistToggleLabel" Text="Assist" FontSize="11"/>
+                            </StackPanel>
                         </Button>
-                        <Button x:Name="SnowToggleBtn" Style="{StaticResource GhostIconBtn}" Margin="0,0,2,0"
+                        <Button x:Name="SnowToggleBtn" Style="{StaticResource GhostIconBtn}" Height="30" Margin="0,0,2,0"
                                 Focusable="True"
                                 AutomationProperties.Name="Toggle Snow"
                                 AutomationProperties.HelpText="Toggle falling snow overlay on the Master Prompter window"
                                 ToolTip="Toggle Snow (❄)">
                             <TextBlock x:Name="SnowToggleLabel" Text="❄" FontSize="12"/>
                         </Button>
-                        <Button x:Name="PinBtn" Style="{StaticResource GhostIconBtn}" Margin="0,0,2,0" ToolTip="Toggle always on top">
+                        <Button x:Name="PinBtn" Style="{StaticResource GhostIconBtn}" Height="30" MinWidth="48" Margin="0,0,2,0" ToolTip="Toggle always on top">
                             <TextBlock x:Name="PinLabel" Text="Pinned" FontSize="10.5"/>
                         </Button>
-                        <Button x:Name="ManageModelsBtn" Style="{StaticResource GhostIconBtn}" Margin="0,0,1,0" ToolTip="Manage saved models &amp; settings">
+                        <Button x:Name="ManageModelsBtn" Style="{StaticResource GhostIconBtn}" Height="30" Margin="0,0,5,0" ToolTip="Manage saved models &amp; settings">
                             <TextBlock Text="⚙" FontSize="12.5"/>
                         </Button>
-                        <Button x:Name="HideBtn" Style="{StaticResource GhostIconBtn}" Margin="0,0,1,0" ToolTip="Minimize to taskbar">
+                        <Border Width="1" Height="20" Background="#293244" Margin="0,0,5,0" VerticalAlignment="Center"/>
+                        <Button x:Name="HideBtn" Style="{StaticResource GhostIconBtn}" Height="30" Margin="0,0,1,0" ToolTip="Minimize to taskbar">
                             <TextBlock Text="–" FontSize="14" Margin="0,-2,0,0"/>
                         </Button>
-                        <Button x:Name="CloseBtn" Style="{StaticResource GhostIconBtn}" ToolTip="Exit Master Prompter">
+                        <Button x:Name="CloseBtn" Style="{StaticResource GhostIconBtn}" Height="30" ToolTip="Exit Master Prompter">
                             <TextBlock Text="×" FontSize="15" Margin="0,-1,0,0"/>
                         </Button>
                     </StackPanel>
                 </Grid>
 
                 <!-- Prompt Composer Box -->
-                <Grid Grid.Row="1" Margin="14,2,14,6">
-                    <TextBlock x:Name="PlaceholderText"
-                               Text="Type your rough prompt here... Pick a category below, then click Master Prompter (or Ctrl+Enter). Nothing gets sent."
-                               Foreground="#646974" FontSize="13.5" TextWrapping="Wrap" IsHitTestVisible="False" Margin="3,4,8,0"/>
-                    <TextBox x:Name="PromptBox" Background="Transparent" Foreground="#ECEEF2" CaretBrush="#ECEEF2"
-                             SelectionBrush="#4B5563" BorderThickness="0" FontSize="13.5" AcceptsReturn="True"
-                             TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" Padding="1,2,4,2"/>
-                </Grid>
+                <Border Grid.Row="1" Margin="18,0,18,14" Background="#131923" BorderBrush="#253044" BorderThickness="1" CornerRadius="15" Padding="16,12,14,12">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="28"/>
+                            <RowDefinition Height="*"/>
+                        </Grid.RowDefinitions>
+                        <Grid Grid.Row="0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <Border Width="6" Height="6" CornerRadius="3" Background="#8295FF" Margin="0,0,8,0" VerticalAlignment="Center"/>
+                                <TextBlock Text="YOUR PROMPT" Foreground="#AAB5CA" FontSize="10" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                            </StackPanel>
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                <Button x:Name="ClearBtn" Style="{StaticResource PillBtn}" Height="24" Padding="8,0" Margin="0,0,8,0"
+                                        Foreground="#F3A0AA" AutomationProperties.Name="Clear this draft text"
+                                        ToolTip="Clear only the text in this draft. Models, settings, and categories stay unchanged.">
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBlock Text="⌫" FontSize="11" Margin="0,0,4,0"/>
+                                        <TextBlock Text="Clear draft" FontSize="10"/>
+                                    </StackPanel>
+                                </Button>
+                                <Border Background="#1A2230" BorderBrush="#2D3A50" BorderThickness="1" CornerRadius="6" Padding="8,3">
+                                    <TextBlock Text="CTRL  +  ENTER" Foreground="#8C9BB8" FontSize="9" FontWeight="SemiBold"/>
+                                </Border>
+                            </StackPanel>
+                        </Grid>
+                        <Grid Grid.Row="1" Margin="0,7,0,0">
+                            <TextBlock x:Name="PlaceholderText"
+                                       Text="Write a rough prompt. Add details, constraints, or the outcome you want."
+                                       Foreground="#748198" FontSize="14" TextWrapping="Wrap" IsHitTestVisible="False" Margin="2,2,10,0"/>
+                            <TextBox x:Name="PromptBox" Background="Transparent" Foreground="#EDF1FA" CaretBrush="#A9B8FF"
+                                     SelectionBrush="#465B91" BorderThickness="0" FontSize="14" AcceptsReturn="True"
+                                     TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" Padding="1,2,4,2"/>
+                        </Grid>
+                    </Grid>
+                </Border>
 
                 <!-- Intent & Suggestion Panel -->
-                <Border x:Name="AssistPanel" Grid.Row="2" Background="#17181C" BorderBrush="#282A30" BorderThickness="0,1,0,0" Padding="12,7,10,8">
+                <Border x:Name="AssistPanel" Grid.Row="2" Margin="18,0,18,12" Background="#121822" BorderBrush="#253044" BorderThickness="1" CornerRadius="13" Padding="12,8,10,9">
                     <Grid>
                         <Grid.RowDefinitions>
                             <RowDefinition Height="Auto"/>
@@ -1368,60 +1540,83 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
-                            <TextBlock x:Name="IntentLabel" Grid.Column="0" Text="Intent: Ready" Foreground="#9EA4B2" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                            <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock Text="✦  ASSIST" Foreground="#9BAAFF" FontSize="9.5" FontWeight="Bold" VerticalAlignment="Center" Margin="0,0,9,0"/>
+                                <TextBlock x:Name="IntentLabel" Text="Ready when you are" Foreground="#AEB8CB" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                            </StackPanel>
                             <StackPanel Grid.Column="1" Orientation="Horizontal">
-                                <Button x:Name="ReanalyzeBtn" Style="{StaticResource GhostIconBtn}" Height="20" MinWidth="20" Padding="4,0" ToolTip="Re-analyze intent from draft">
+                                <Button x:Name="ReanalyzeBtn" Style="{StaticResource GhostIconBtn}" Height="24" MinWidth="24" Padding="4,0" ToolTip="Re-analyze intent from draft">
                                     <TextBlock Text="↻" FontSize="11.5"/>
                                 </Button>
-                                <Button x:Name="DismissAssistBtn" Style="{StaticResource GhostIconBtn}" Height="20" MinWidth="20" Padding="4,0" ToolTip="Hide suggestion panel">
+                                <Button x:Name="DismissAssistBtn" Style="{StaticResource GhostIconBtn}" Height="24" MinWidth="24" Padding="4,0" ToolTip="Hide suggestion panel">
                                     <TextBlock Text="×" FontSize="12"/>
                                 </Button>
                             </StackPanel>
                         </Grid>
-                        <WrapPanel x:Name="SuggestionChips" Grid.Row="1" Margin="0,2,0,0"/>
+                        <WrapPanel x:Name="SuggestionChips" Grid.Row="1" Margin="0,6,0,0"/>
                     </Grid>
                 </Border>
 
-                <!-- Subtle divider -->
-                <Border Grid.Row="3" Height="1" Background="#282A30" Margin="12,0"/>
+                <!-- Bottom control shelf -->
+                <Border Grid.Row="3" Margin="18,0,18,14" Background="#151B26" BorderBrush="#283347" BorderThickness="1" CornerRadius="14" Padding="8,7">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="38"/>
+                            <RowDefinition Height="1"/>
+                            <RowDefinition Height="38"/>
+                        </Grid.RowDefinitions>
+                        <Border Grid.Row="1" Background="#283347" Margin="2,0"/>
 
-                <!-- Bottom Toolbar -->
-                <Grid Grid.Row="4" Margin="10,0,10,0">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*"/>
-                        <ColumnDefinition Width="Auto"/>
-                    </Grid.ColumnDefinitions>
+                        <!-- Context controls -->
+                        <StackPanel Grid.Row="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="2,0,0,0">
+                            <ComboBox x:Name="CategoryCombo" Style="{StaticResource PickerCombo}" MinWidth="118" MaxWidth="148" Margin="0,0,7,0"
+                                      ToolTip="Starter &amp; custom categories (+ Create New...)"/>
+                            <ComboBox x:Name="ModelCombo" Style="{StaticResource PickerCombo}" MinWidth="158" MaxWidth="220" Margin="0,0,7,0"
+                                      ToolTip="Active connected model (no re-entering keys)"/>
+                            <Button x:Name="NewModelBtn" Style="{StaticResource PillBtn}" Height="36" Padding="10,0" ToolTip="Connect a new provider + model">
+                                <TextBlock x:Name="NewModelLabel" Text="+ Model"/>
+                            </Button>
+                        </StackPanel>
 
-                    <!-- Left: Category Picker + Connected Active Model Picker + New Model -->
-                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                        <ComboBox x:Name="CategoryCombo" Style="{StaticResource PickerCombo}" MinWidth="104" MaxWidth="136" Margin="0,0,6,0"
-                                  ToolTip="Starter &amp; custom categories (+ Create New...)"/>
-                        <ComboBox x:Name="ModelCombo" Style="{StaticResource PickerCombo}" MinWidth="148" MaxWidth="220" Margin="0,0,5,0"
-                                  ToolTip="Active connected model (no re-entering keys)"/>
-                        <Button x:Name="NewModelBtn" Style="{StaticResource PillBtn}" Padding="8,0" ToolTip="Connect a new provider + model">
-                            <TextBlock x:Name="NewModelLabel" Text="+ Model"/>
-                        </Button>
-                    </StackPanel>
-
-                    <!-- Right: Undo + Copy + Master Prompter / MP -->
-                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                        <Button x:Name="UndoBtn" Style="{StaticResource PillBtn}" IsEnabled="False" Margin="6,0,5,0" Padding="8,0" ToolTip="Undo back to previous draft">
-                            <TextBlock Text="↩" FontSize="13"/>
-                        </Button>
-                        <Button x:Name="CopyBtn" Style="{StaticResource PillBtn}" Margin="0,0,6,0" ToolTip="Copy prompt to clipboard">
-                            <TextBlock x:Name="CopyLabel" Text="Copy"/>
-                        </Button>
-                        <Button x:Name="EnhanceBtn" Style="{StaticResource SendBtn}" ToolTip="Analyze intent &amp; rewrite inside this box — nothing gets sent (Ctrl+Enter)">
-                            <StackPanel Orientation="Horizontal">
-                                <TextBlock x:Name="EnhanceLabel" Text="Master Prompter"/>
-                                <TextBlock x:Name="EnhanceArrow" Text=" ↵" Opacity="0.65" FontWeight="Normal"/>
-                            </StackPanel>
-                        </Button>
-                    </StackPanel>
-                </Grid>
+                        <!-- Draft actions -->
+                        <StackPanel Grid.Row="2" Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Right" Margin="0,0,1,0">
+                            <Button x:Name="UndoBtn" Style="{StaticResource PillBtn}" Width="38" Height="36" IsEnabled="False" Margin="0,0,6,0" Padding="0" ToolTip="Undo back to previous draft">
+                                <TextBlock Text="↩" FontSize="13"/>
+                            </Button>
+                            <Button x:Name="RedoBtn" Style="{StaticResource PillBtn}" Width="38" Height="36" IsEnabled="False" Margin="0,0,7,0" Padding="0" ToolTip="Redo the last undone draft change">
+                                <TextBlock Text="↪" FontSize="13"/>
+                            </Button>
+                            <Button x:Name="CopyBtn" Style="{StaticResource PillBtn}" Height="36" Margin="0,0,7,0" Padding="13,0" ToolTip="Copy prompt to clipboard">
+                                <TextBlock x:Name="CopyLabel" Text="Copy"/>
+                            </Button>
+                            <Button x:Name="RephraseBtn" Style="{StaticResource PillBtn}" Height="36" Margin="0,0,7,0" Padding="12,0"
+                                    AutomationProperties.Name="Rephrase current prompt" ToolTip="Rephrase the current text while preserving its meaning">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="↻" Foreground="#A9B8FF" FontSize="13" Margin="0,0,5,0"/>
+                                    <TextBlock Text="Rephrase"/>
+                                </StackPanel>
+                            </Button>
+                            <Button x:Name="ExternalRephraseBtn" Style="{StaticResource PillBtn}" Height="36" Margin="0,0,7,0" Padding="10,0"
+                                    AutomationProperties.Name="Rephrase from Other App" ToolTip="Rephrase text selected and copied from another application. You will be asked which app it came from.">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="▣" Foreground="#91D9C0" FontSize="12" Margin="0,0,5,0"/>
+                                    <TextBlock Text="Rephrase from Other App"/>
+                                </StackPanel>
+                            </Button>
+                            <Button x:Name="EnhanceBtn" Style="{StaticResource SendBtn}" ToolTip="Analyze intent &amp; rewrite inside this box — nothing gets sent (Ctrl+Enter)">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock x:Name="EnhanceLabel" Text="Master Prompter"/>
+                                    <TextBlock x:Name="EnhanceArrow" Text=" ↵" Opacity="0.65" FontWeight="Normal"/>
+                                    <ProgressBar x:Name="ProcessingProgress" Width="28" Height="4" Margin="8,0,0,0" IsIndeterminate="True"
+                                                 Visibility="Collapsed" Foreground="#E5E9FF" Background="#4C5B9B"/>
+                                </StackPanel>
+                            </Button>
+                        </StackPanel>
+                    </Grid>
+                </Border>
 
                 <!-- Corner Resize Thumb -->
-                <Thumb x:Name="ResizeThumb" Grid.Row="4" Width="14" Height="14" HorizontalAlignment="Right" VerticalAlignment="Bottom" Cursor="SizeNWSE" Margin="0,0,3,3">
+                <Thumb x:Name="ResizeThumb" Grid.Row="3" Width="14" Height="14" HorizontalAlignment="Right" VerticalAlignment="Bottom" Cursor="SizeNWSE" Margin="0,0,3,3">
                     <Thumb.Template>
                         <ControlTemplate TargetType="Thumb">
                             <Border Background="Transparent">
@@ -1431,7 +1626,7 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
                     </Thumb.Template>
                 </Thumb>
                 <!-- Click-through Snow Overlay Canvas (clipped to CardBorder rounded corners) -->
-                <Canvas x:Name="SnowCanvas" Grid.Row="0" Grid.RowSpan="5"
+                <Canvas x:Name="SnowCanvas" Grid.Row="0" Grid.RowSpan="4"
                         IsHitTestVisible="False" ClipToBounds="True"
                         Visibility="Collapsed" Panel.ZIndex="10"/>
             </Grid>
@@ -1477,17 +1672,66 @@ $script:CategoryCombo = $script:Window.FindName('CategoryCombo')
 $script:ModelCombo = $script:Window.FindName('ModelCombo')
 $script:NewModelBtn = $script:Window.FindName('NewModelBtn')
 $script:UndoBtn = $script:Window.FindName('UndoBtn')
+$script:RedoBtn = $script:Window.FindName('RedoBtn')
 $script:CopyBtn = $script:Window.FindName('CopyBtn')
+$script:ClearBtn = $script:Window.FindName('ClearBtn')
+$script:RephraseBtn = $script:Window.FindName('RephraseBtn')
+$script:ExternalRephraseBtn = $script:Window.FindName('ExternalRephraseBtn')
 $script:CopyLabel = $script:Window.FindName('CopyLabel')
 $script:EnhanceBtn = $script:Window.FindName('EnhanceBtn')
 $script:EnhanceLabel = $script:Window.FindName('EnhanceLabel')
 $script:EnhanceArrow = $script:Window.FindName('EnhanceArrow')
+$script:ProcessingProgress = $script:Window.FindName('ProcessingProgress')
 $script:ResizeThumb = $script:Window.FindName('ResizeThumb')
+
+function Enable-MacModalTransition {
+    param([System.Windows.Window]$ModalWindow)
+    $scale = New-Object System.Windows.Media.ScaleTransform(0.96, 0.96)
+    $ModalWindow.RenderTransform = $scale
+    $ModalWindow.RenderTransformOrigin = New-Object System.Windows.Point(0.5, 0.5)
+    $ModalWindow.Opacity = 0
+    $state = @{ Window = $ModalWindow; Closing = $false }
+
+    $ModalWindow.Add_ContentRendered({
+        $ease = New-Object System.Windows.Media.Animation.CubicEase
+        $ease.EasingMode = [System.Windows.Media.Animation.EasingMode]::EaseOut
+        $duration = [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(180))
+        $fade = New-Object System.Windows.Media.Animation.DoubleAnimation
+        $fade.To = 1; $fade.Duration = $duration; $fade.EasingFunction = $ease
+        $scaleX = New-Object System.Windows.Media.Animation.DoubleAnimation
+        $scaleX.To = 1; $scaleX.Duration = $duration; $scaleX.EasingFunction = $ease
+        $scaleY = New-Object System.Windows.Media.Animation.DoubleAnimation
+        $scaleY.To = 1; $scaleY.Duration = $duration; $scaleY.EasingFunction = $ease
+        $sender.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $fade)
+        $sender.RenderTransform.BeginAnimation([System.Windows.Media.ScaleTransform]::ScaleXProperty, $scaleX)
+        $sender.RenderTransform.BeginAnimation([System.Windows.Media.ScaleTransform]::ScaleYProperty, $scaleY)
+    }.GetNewClosure())
+
+    $ModalWindow.Add_Closing({
+        param($sender, $eventArgs)
+        if ($state.Closing) { return }
+        $eventArgs.Cancel = $true
+        $state.Closing = $true
+        $ease = New-Object System.Windows.Media.Animation.CubicEase
+        $ease.EasingMode = [System.Windows.Media.Animation.EasingMode]::EaseIn
+        $duration = [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(140))
+        $fade = New-Object System.Windows.Media.Animation.DoubleAnimation
+        $fade.To = 0; $fade.Duration = $duration; $fade.EasingFunction = $ease
+        $scaleX = New-Object System.Windows.Media.Animation.DoubleAnimation
+        $scaleX.To = 0.97; $scaleX.Duration = $duration; $scaleX.EasingFunction = $ease
+        $scaleY = New-Object System.Windows.Media.Animation.DoubleAnimation
+        $scaleY.To = 0.97; $scaleY.Duration = $duration; $scaleY.EasingFunction = $ease
+        $fade.Add_Completed({ $state.Window.Close() }.GetNewClosure())
+        $sender.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $fade)
+        $sender.RenderTransform.BeginAnimation([System.Windows.Media.ScaleTransform]::ScaleXProperty, $scaleX)
+        $sender.RenderTransform.BeginAnimation([System.Windows.Media.ScaleTransform]::ScaleYProperty, $scaleY)
+    }.GetNewClosure())
+}
 
 # Restore window size & position
 $workArea = [System.Windows.SystemParameters]::WorkArea
-$script:Window.Width = [math]::Max(460, [double]$script:Config.window.width)
-$script:Window.Height = [math]::Max(170, [double]$script:Config.window.height)
+$script:Window.Width = [math]::Max(680, [double]$script:Config.window.width)
+$script:Window.Height = [math]::Max(430, [double]$script:Config.window.height)
 if ($null -ne $script:Config.window.left -and $null -ne $script:Config.window.top) {
     $l = [double]$script:Config.window.left
     $t = [double]$script:Config.window.top
@@ -1508,10 +1752,10 @@ function Set-Status {
     $bc = New-Object System.Windows.Media.BrushConverter
     switch ($Tone) {
         'working' { $script:StatusDot.Background = $bc.ConvertFromString('#A1A7B3'); $script:CardBorder.BorderBrush = $bc.ConvertFromString('#525662') }
-        'ok'      { $script:StatusDot.Background = $bc.ConvertFromString('#4ADE80'); $script:CardBorder.BorderBrush = $bc.ConvertFromString('#32353D') }
+        'ok'      { $script:StatusDot.Background = $bc.ConvertFromString('#59D6A0'); $script:CardBorder.BorderBrush = $bc.ConvertFromString('#2A3446') }
         'warn'    { $script:StatusDot.Background = $bc.ConvertFromString('#FBBF24'); $script:CardBorder.BorderBrush = $bc.ConvertFromString('#5B4C2A') }
         'error'   { $script:StatusDot.Background = $bc.ConvertFromString('#F87171'); $script:CardBorder.BorderBrush = $bc.ConvertFromString('#5E3135') }
-        default   { $script:StatusDot.Background = $bc.ConvertFromString('#4ADE80'); $script:CardBorder.BorderBrush = $bc.ConvertFromString('#32353D') }
+        default   { $script:StatusDot.Background = $bc.ConvertFromString('#59D6A0'); $script:CardBorder.BorderBrush = $bc.ConvertFromString('#2A3446') }
     }
     if ($ResetAfterMs -gt 0) {
         $t = New-Object System.Windows.Threading.DispatcherTimer
@@ -1522,8 +1766,8 @@ function Set-Status {
             if (-not $script:IsBusy) {
                 $script:StatusHint.Text = ''
                 $bc2 = New-Object System.Windows.Media.BrushConverter
-                $script:StatusDot.Background = $bc2.ConvertFromString('#4ADE80')
-                $script:CardBorder.BorderBrush = $bc2.ConvertFromString('#32353D')
+                $script:StatusDot.Background = $bc2.ConvertFromString('#59D6A0')
+                $script:CardBorder.BorderBrush = $bc2.ConvertFromString('#2A3446')
             }
         })
         $script:StatusResetTimer = $t
@@ -1536,7 +1780,7 @@ function Sync-PinUI {
     $bc = New-Object System.Windows.Media.BrushConverter
     if ($script:Config.pinned) {
         $script:PinLabel.Text = 'Pinned'
-        $script:PinBtn.Foreground = $bc.ConvertFromString('#D4D7DF')
+        $script:PinBtn.Foreground = $bc.ConvertFromString('#D8DFF0')
     } else {
         $script:PinLabel.Text = 'Pin'
         $script:PinBtn.Foreground = $bc.ConvertFromString('#6B707B')
@@ -1544,9 +1788,41 @@ function Sync-PinUI {
 }
 
 function Sync-AssistUI {
-    $script:AssistPanel.Visibility = if ($script:AssistVisible) { 'Visible' } else { 'Collapsed' }
+    if ($script:AssistHideTimer) { $script:AssistHideTimer.Stop(); $script:AssistHideTimer = $null }
+    $duration = [TimeSpan]::FromMilliseconds(190)
+    if ($script:AssistVisible) {
+        $script:AssistPanel.Visibility = 'Visible'
+        $script:AssistPanel.Opacity = 0
+        $script:AssistPanel.RenderTransformOrigin = New-Object System.Windows.Point(0.5, 0.5)
+        $scale = New-Object System.Windows.Media.ScaleTransform(0.97, 0.97)
+        $script:AssistPanel.RenderTransform = $scale
+        $fadeIn = New-Object System.Windows.Media.Animation.DoubleAnimation(0, 1, $duration)
+        $scaleIn = New-Object System.Windows.Media.Animation.DoubleAnimation(0.97, 1, $duration)
+        $script:AssistPanel.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $fadeIn)
+        $scale.BeginAnimation([System.Windows.Media.ScaleTransform]::ScaleXProperty, $scaleIn)
+        $scale.BeginAnimation([System.Windows.Media.ScaleTransform]::ScaleYProperty, $scaleIn)
+    } elseif ($script:AssistPanel.Visibility -eq 'Visible') {
+        $fadeOut = New-Object System.Windows.Media.Animation.DoubleAnimation(1, 0, $duration)
+        $scaleOut = New-Object System.Windows.Media.Animation.DoubleAnimation(1, 0.97, $duration)
+        $script:AssistPanel.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $fadeOut)
+        if ($script:AssistPanel.RenderTransform -is [System.Windows.Media.ScaleTransform]) {
+            $script:AssistPanel.RenderTransform.BeginAnimation([System.Windows.Media.ScaleTransform]::ScaleXProperty, $scaleOut)
+            $script:AssistPanel.RenderTransform.BeginAnimation([System.Windows.Media.ScaleTransform]::ScaleYProperty, $scaleOut)
+        }
+        $script:AssistHideTimer = New-Object System.Windows.Threading.DispatcherTimer
+        $script:AssistHideTimer.Interval = [TimeSpan]::FromMilliseconds(200)
+        $script:AssistHideTimer.Add_Tick({
+            param($sender, $eventArgs)
+            $sender.Stop()
+            $script:AssistPanel.Visibility = 'Collapsed'
+            $script:AssistPanel.Opacity = 1
+            $script:AssistPanel.RenderTransform = $null
+            $script:AssistHideTimer = $null
+        })
+        $script:AssistHideTimer.Start()
+    }
     $bc = New-Object System.Windows.Media.BrushConverter
-    $script:AssistToggleBtn.Foreground = if ($script:AssistVisible) { $bc.ConvertFromString('#D4D7DF') } else { $bc.ConvertFromString('#6B707B') }
+    $script:AssistToggleBtn.Foreground = if ($script:AssistVisible) { $bc.ConvertFromString('#A9B8FF') } else { $bc.ConvertFromString('#748198') }
 }
 
 function Update-SnowClip {
@@ -1648,28 +1924,74 @@ function Sync-SnowUI {
 
 function Sync-ActionButtonUI {
     $active = Get-ActiveModel
+    $script:ProcessingProgress.Visibility = 'Collapsed'
     if ($script:IsBusy) {
-        $script:EnhanceLabel.Text = 'Enhancing...'
+        $script:EnhanceLabel.Text = 'Processing...'
         $script:EnhanceArrow.Visibility = 'Collapsed'
+        $script:ProcessingProgress.Visibility = 'Visible'
         $script:EnhanceBtn.IsEnabled = $false
+        $script:RephraseBtn.IsEnabled = $false
+        $script:ExternalRephraseBtn.IsEnabled = $false
+        $script:ClearBtn.IsEnabled = $false
+        $script:UndoBtn.IsEnabled = $false
+        $script:RedoBtn.IsEnabled = $false
         return
     }
     $script:EnhanceBtn.IsEnabled = $true
+    $script:RephraseBtn.IsEnabled = $true
+    $script:ExternalRephraseBtn.IsEnabled = $true
+    $script:ClearBtn.IsEnabled = $true
+    $script:UndoBtn.IsEnabled = ($script:UndoStack.Count -gt 0)
+    $script:RedoBtn.IsEnabled = ($script:RedoStack.Count -gt 0)
     if (-not $active) {
         $script:EnhanceLabel.Text = 'Connect Model'
         $script:EnhanceArrow.Visibility = 'Collapsed'
         $script:PromptBox.IsReadOnly = $false
-        $script:PlaceholderText.Text = 'Type your draft here anytime — click "+ Model" or "Connect Model" when ready to enhance.'
+        $script:PlaceholderText.Text = 'Write a draft, then connect a provider to enhance it.'
         return
     }
     $script:PromptBox.IsReadOnly = $false
-    $script:PlaceholderText.Text = 'Type your rough prompt here... Pick a category below, then click Master Prompter (or Ctrl+Enter). Nothing gets sent.'
+    $script:PlaceholderText.Text = 'Write a rough prompt. Add details, constraints, or the outcome you want.'
     $script:EnhanceArrow.Visibility = 'Visible'
     if ($script:Window.ActualWidth -lt 580 -and $script:Window.ActualWidth -gt 0) {
         $script:EnhanceLabel.Text = 'MP'
     } else {
         $script:EnhanceLabel.Text = 'Master Prompter'
     }
+}
+
+function Find-DescendantScrollViewer {
+    param([System.Windows.DependencyObject]$Element)
+    if ($Element -is [System.Windows.Controls.ScrollViewer]) { return $Element }
+    $count = [System.Windows.Media.VisualTreeHelper]::GetChildrenCount($Element)
+    for ($i = 0; $i -lt $count; $i++) {
+        $found = Find-DescendantScrollViewer ([System.Windows.Media.VisualTreeHelper]::GetChild($Element, $i))
+        if ($found) { return $found }
+    }
+    return $null
+}
+
+function Start-SmoothPromptScroll {
+    if (-not $script:PromptScrollViewer) { return }
+    if (-not $script:PromptScrollTimer) {
+        $script:PromptScrollTimer = New-Object System.Windows.Threading.DispatcherTimer
+        $script:PromptScrollTimer.Interval = [TimeSpan]::FromMilliseconds(16)
+        $script:PromptScrollTimer.Add_Tick({
+            if (-not $script:PromptScrollViewer) {
+                $script:PromptScrollTimer.Stop()
+                return
+            }
+            $current = $script:PromptScrollViewer.VerticalOffset
+            $remaining = $script:PromptScrollTarget - $current
+            if ([math]::Abs($remaining) -lt 0.75) {
+                $script:PromptScrollViewer.ScrollToVerticalOffset($script:PromptScrollTarget)
+                $script:PromptScrollTimer.Stop()
+            } else {
+                $script:PromptScrollViewer.ScrollToVerticalOffset($current + ($remaining * 0.28))
+            }
+        })
+    }
+    if (-not $script:PromptScrollTimer.IsEnabled) { $script:PromptScrollTimer.Start() }
 }
 
 function Save-DraftText {
@@ -2566,6 +2888,7 @@ function Dispose-CurrentJob {
 }
 
 function Start-Enhance {
+    param([ValidateSet('enhance', 'rephrase', 'external-rephrase')][string]$Mode = 'enhance')
     if ($script:IsBusy) { return }
 
     $active = Get-ActiveModel
@@ -2593,16 +2916,32 @@ function Start-Enhance {
         $apiKey = $dec.Key
     }
 
-    $cat = Get-ActiveCategory
-    $sysPrompt = Build-SystemPrompt $cat
+    $script:EnhanceMode = $Mode
+    $script:EnhanceCaretIndex = $script:PromptBox.CaretIndex
+    $script:EnhanceSelectionStart = $script:PromptBox.SelectionStart
+    $script:EnhanceSelectionLength = $script:PromptBox.SelectionLength
+    if ($Mode -eq 'rephrase' -or $Mode -eq 'external-rephrase') {
+        $sourceApp = if ($Mode -eq 'external-rephrase') { $script:ExternalSourceApp } else { '' }
+        $sysPrompt = Build-RephraseSystemPrompt -SourceApp $sourceApp
+    } else {
+        $cat = Get-ActiveCategory
+        $sysPrompt = Build-SystemPrompt $cat
+    }
 
     $script:UndoStack.Push($draft)
+    $script:RedoStack.Clear()
     $script:UndoBtn.IsEnabled = $true
+    $script:RedoBtn.IsEnabled = $false
     $script:IsBusy = $true
     $script:ModelCombo.IsEnabled = $false
     $script:PromptBox.IsReadOnly = $true
     Sync-ActionButtonUI
-    Set-Status -Text "Analyzing & rewriting ($($active.displayName))..." -Tone 'working'
+    $operationText = switch ($Mode) {
+        'rephrase' { 'Rephrasing' }
+        'external-rephrase' { "Rephrasing text from $script:ExternalSourceApp" }
+        default { 'Analyzing & rewriting' }
+    }
+    Set-Status -Text "$operationText ($($active.displayName))..." -Tone 'working'
 
     $rs = [runspacefactory]::CreateRunspace()
     $rs.Open()
@@ -2623,14 +2962,69 @@ function Start-Enhance {
     $script:CurrentJob = [pscustomobject]@{ Ps = $ps; Handle = $handle }
 }
 
+function Clear-AllPromptText {
+    if ($script:IsBusy -or [string]::IsNullOrEmpty($script:PromptBox.Text)) { return }
+    $script:UndoStack.Push($script:PromptBox.Text)
+    $script:RedoStack.Clear()
+    $script:UndoBtn.IsEnabled = $true
+    $script:RedoBtn.IsEnabled = $false
+    $script:PromptBox.Clear()
+    Save-DraftText
+    if ($script:AssistVisible) { Update-SuggestionPanel }
+    Set-Status -Text 'Draft text cleared — Undo restores it' -Tone 'ok' -ResetAfterMs 1800
+    $script:PromptBox.Focus() | Out-Null
+}
+
 function Undo-LastEnhance {
     if ($script:IsBusy -or $script:UndoStack.Count -eq 0) { return }
+    $script:RedoStack.Push([string]$script:PromptBox.Text)
     $prev = $script:UndoStack.Pop()
     $script:PromptBox.Text = $prev
     $script:PromptBox.CaretIndex = $prev.Length
     $script:UndoBtn.IsEnabled = ($script:UndoStack.Count -gt 0)
+    $script:RedoBtn.IsEnabled = $true
     $script:PromptBox.Focus() | Out-Null
     Set-Status -Text 'Original draft restored' -Tone 'ok' -ResetAfterMs 1600
+}
+
+function Redo-LastChange {
+    if ($script:IsBusy -or $script:RedoStack.Count -eq 0) { return }
+    $script:UndoStack.Push([string]$script:PromptBox.Text)
+    $next = $script:RedoStack.Pop()
+    $script:PromptBox.Text = $next
+    $script:PromptBox.CaretIndex = $next.Length
+    $script:UndoBtn.IsEnabled = ($script:UndoStack.Count -gt 0)
+    $script:RedoBtn.IsEnabled = ($script:RedoStack.Count -gt 0)
+    $script:PromptBox.Focus() | Out-Null
+    Set-Status -Text 'Draft change restored' -Tone 'ok' -ResetAfterMs 1600
+}
+
+function Start-ExternalRephrase {
+    if ($script:IsBusy) { return }
+    try { $selectedText = [System.Windows.Clipboard]::GetText([System.Windows.TextDataFormat]::UnicodeText) } catch { $selectedText = '' }
+    if ([string]::IsNullOrWhiteSpace($selectedText)) {
+        Set-Status -Text 'Copy selected text in the other app first' -Tone 'warn' -ResetAfterMs 2600
+        return
+    }
+
+    $sourceApp = [Microsoft.VisualBasic.Interaction]::InputBox(
+        "Which application did you copy this selected text from? This helps the model interpret app-specific terms.",
+        'Rephrase from Other App',
+        ''
+    ).Trim()
+    if (-not $sourceApp) {
+        Set-Status -Text 'Source app not provided — nothing was sent' -Tone 'default' -ResetAfterMs 2000
+        return
+    }
+
+    $priorDraft = [string]$script:PromptBox.Text
+    if ($priorDraft) { $script:UndoStack.Push($priorDraft) }
+    $script:RedoStack.Clear()
+    $script:PromptBox.Text = $selectedText.TrimEnd()
+    $script:PromptBox.CaretIndex = $script:PromptBox.Text.Length
+    $script:ExternalSourceApp = $sourceApp
+    Start-Enhance -Mode 'external-rephrase'
+    $script:ExternalSourceApp = ''
 }
 
 function Copy-PromptBox {
@@ -2777,22 +3171,36 @@ $script:PromptBox.Add_TextChanged({
     $dt.Start()
 })
 
+$script:PromptBox.Add_Loaded({
+    $script:PromptBox.ApplyTemplate()
+    $part = $script:PromptBox.Template.FindName('PART_ContentHost', $script:PromptBox)
+    if ($part -is [System.Windows.Controls.ScrollViewer]) {
+        $script:PromptScrollViewer = $part
+    } elseif ($part) {
+        $script:PromptScrollViewer = Find-DescendantScrollViewer $part
+    }
+})
+
+$script:PromptBox.Add_PreviewMouseWheel({
+    param($s, $e)
+    if (-not $script:PromptScrollViewer -or $script:PromptScrollViewer.ScrollableHeight -le 0) { return }
+    $e.Handled = $true
+    $wheelLines = [System.Windows.SystemParameters]::WheelScrollLines
+    if ($wheelLines -le 0) { $wheelLines = 8 }
+    $wheelLines = [math]::Min(8, [math]::Max(1, $wheelLines))
+    $baseOffset = if ($script:PromptScrollTimer -and $script:PromptScrollTimer.IsEnabled) { $script:PromptScrollTarget } else { $script:PromptScrollViewer.VerticalOffset }
+    $distance = ([math]::Abs([double]$e.Delta) / 120.0) * $wheelLines * 18.0
+    if ($e.Delta -gt 0) { $baseOffset -= $distance } else { $baseOffset += $distance }
+    $script:PromptScrollTarget = [math]::Max(0, [math]::Min($script:PromptScrollViewer.ScrollableHeight, $baseOffset))
+    Start-SmoothPromptScroll
+})
+
 $script:PromptBox.Add_PreviewKeyDown({
     param($s, $e)
     $mods = [System.Windows.Input.Keyboard]::Modifiers
     if ($e.Key -eq [System.Windows.Input.Key]::Enter -and ($mods -band [System.Windows.Input.ModifierKeys]::Control)) {
         $e.Handled = $true
         Start-Enhance
-    }
-    elseif ($e.Key -eq [System.Windows.Input.Key]::Delete -and $mods -eq [System.Windows.Input.ModifierKeys]::None) {
-        if (-not $script:PromptBox.IsReadOnly -and -not [string]::IsNullOrEmpty($script:PromptBox.Text)) {
-            $e.Handled = $true
-            $script:UndoStack.Push($script:PromptBox.Text)
-            $script:UndoBtn.IsEnabled = $true
-            $script:PromptBox.Clear()
-            Save-DraftText
-            Set-Status -Text 'Cleared (↩ to undo)' -Tone 'ok' -ResetAfterMs 1800
-        }
     }
 })
 
@@ -2854,7 +3262,11 @@ $script:PinBtn.Add_Click({ $script:Config.pinned = -not [bool]$script:Config.pin
 $script:NewModelBtn.Add_Click({ Open-ModelModal | Out-Null })
 $script:ManageModelsBtn.Add_Click({ Open-ManageModelsModal })
 $script:EnhanceBtn.Add_Click({ Start-Enhance })
+$script:RephraseBtn.Add_Click({ Start-Enhance -Mode 'rephrase' })
+$script:ExternalRephraseBtn.Add_Click({ Start-ExternalRephrase })
+$script:ClearBtn.Add_Click({ Clear-AllPromptText })
 $script:UndoBtn.Add_Click({ Undo-LastEnhance })
+$script:RedoBtn.Add_Click({ Redo-LastChange })
 $script:CopyBtn.Add_Click({ Copy-PromptBox })
 $script:HideBtn.Add_Click({
     $script:Window.WindowState = [System.Windows.WindowState]::Minimized
@@ -2900,10 +3312,21 @@ $script:PollTimer.Add_Tick({
             Set-Status -Text $errMsg -Tone 'error' -ResetAfterMs 5500
         } elseif ($enhanced) {
             $script:PromptBox.Text = $enhanced
-            $script:PromptBox.CaretIndex = $enhanced.Length
+            $caretIndex = [math]::Min([math]::Max(0, [int]$script:EnhanceCaretIndex), $enhanced.Length)
+            $script:PromptBox.CaretIndex = $caretIndex
+            if ($script:EnhanceSelectionLength -gt 0) {
+                $selectionStart = [math]::Min([math]::Max(0, [int]$script:EnhanceSelectionStart), $enhanced.Length)
+                $selectionLength = [math]::Min([int]$script:EnhanceSelectionLength, $enhanced.Length - $selectionStart)
+                $script:PromptBox.Select($selectionStart, $selectionLength)
+            }
             $script:PromptBox.Focus() | Out-Null
             Save-DraftText
-            Set-Status -Text 'Enhanced — nothing sent (↩ to undo)' -Tone 'ok' -ResetAfterMs 2800
+            $doneText = switch ($script:EnhanceMode) {
+                'rephrase' { 'Rephrased — original available via Undo' }
+                'external-rephrase' { 'External text rephrased — Undo restores the previous draft' }
+                default { 'Enhanced — nothing sent (↩ to undo)' }
+            }
+            Set-Status -Text $doneText -Tone 'ok' -ResetAfterMs 2800
         }
     }
 })

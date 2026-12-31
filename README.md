@@ -71,6 +71,7 @@ The app creates `config.json`, `draft.txt`, and `error.log` beside the program. 
 - `Create-DesktopShortcut.ps1` — optional desktop shortcut helper
 - `categories.json` — starter categories
 - `MasterPrompter.ico` — application icon
+- `tests/Test-App.ps1` — automated checks, also run on every pull request
 
 ## License
 

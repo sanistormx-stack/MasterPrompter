@@ -25,10 +25,6 @@ jobs:
           name: screenshots
           path: screenshots
           if-no-files-found: ignore
-      - name: Print screenshots
-        if: always()
-        shell: powershell
-        run: Get-ChildItem screenshots\*.png | Where-Object Name -match 'theme|custom|tab-locked|460' | ForEach-Object { "IMG $($_.Name) " + [Convert]::ToBase64String([IO.File]::ReadAllBytes($_.FullName)) }
   build:
     runs-on: windows-latest
     timeout-minutes: 10
@@ -44,3 +40,6 @@ jobs:
         with:
           name: MasterPrompter-test-build
           path: MasterPrompter.exe
+      - name: Start the exe and answer its taskbar question
+        shell: cmd
+        run: powershell -NoProfile -STA -ExecutionPolicy Bypass -File tests\Test-Exe.ps1

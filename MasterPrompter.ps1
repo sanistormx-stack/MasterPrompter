@@ -2947,6 +2947,7 @@ function Show-PickerColor {
     $ui.Updating = $true
     $ui.Bright.Value = $hsv[2] * 100
     $ui.Swatch.Background = New-Object System.Windows.Media.SolidColorBrush($Color)
+    foreach ($field in $ui.Hex, $ui.Red, $ui.Green, $ui.Blue) { $field.BorderBrush = New-Brush '#32353D' }
     if ($Skip -ne $ui.Hex) { $ui.Hex.Text = '#{0:X2}{1:X2}{2:X2}' -f $Color.R, $Color.G, $Color.B }
     if ($Skip -ne $ui.Red) { $ui.Red.Text = [string]$Color.R }
     if ($Skip -ne $ui.Green) { $ui.Green.Text = [string]$Color.G }

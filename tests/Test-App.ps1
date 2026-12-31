@@ -194,8 +194,8 @@ try {
     $script:TabPinBtn.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent)))
     Save-Screenshot 'tab-locked'
     Move-Mouse -20
-    Check 'pinned tab does not move' ($script:Window.Top -eq $top)
-    if ($script:SideState -eq 'hidden') { Move-Mouse 0 }
+    Check 'pinned tab does not move or open when dragged' ($script:Window.Top -eq $top -and $script:SideState -eq 'hidden')
+    Move-Mouse 0
     Check 'click opens the window' ($script:SideState -eq 'open')
     Hide-ToSide; Wait-Ui 700
     Check 'tab returns to where it was dragged' ($script:Window.Top -eq $top)

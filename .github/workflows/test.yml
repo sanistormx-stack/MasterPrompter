@@ -25,6 +25,11 @@ jobs:
           name: screenshots
           path: screenshots
           if-no-files-found: ignore
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
       - name: Build the exe
         shell: powershell
         run: |
@@ -35,7 +40,3 @@ jobs:
         with:
           name: MasterPrompter-test-build
           path: MasterPrompter.exe
-      - name: Print screenshots
-        if: always()
-        shell: powershell
-        run: Get-ChildItem screenshots\tab-*.png | ForEach-Object { "IMG $($_.Name) " + [Convert]::ToBase64String([IO.File]::ReadAllBytes($_.FullName)) }

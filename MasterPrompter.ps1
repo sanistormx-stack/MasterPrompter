@@ -3789,10 +3789,11 @@ $script:EdgeTab.Add_PreviewMouseLeftButtonDown({
 $script:EdgeTab.Add_PreviewMouseMove({
     param($s, $e)
     $drag = $script:TabDrag
-    if (-not $drag -or $script:Config.tabPinned -or $e.LeftButton -ne 'Pressed') { return }
+    if (-not $drag -or $e.LeftButton -ne 'Pressed') { return }
     $pixels = [System.Windows.Forms.Cursor]::Position.Y - $drag.StartY
     if (-not $drag.Moved -and [math]::Abs($pixels) -lt 5) { return }
     $drag.Moved = $true
+    if ($script:Config.tabPinned) { return }
     $scale = [System.Windows.PresentationSource]::FromVisual($script:Window).CompositionTarget.TransformFromDevice.M22
     Move-SideTab ($drag.StartTop + $pixels * $scale)
 })
@@ -3803,6 +3804,7 @@ $script:EdgeTab.Add_PreviewMouseLeftButtonUp({
     if (-not $moved) { return }
     $e.Handled = $true
     $script:EdgeTab.ReleaseMouseCapture()
+    if ($script:Config.tabPinned) { return }
     $script:Config.tabTop = [math]::Round($script:Window.Top, 0)
     Save-Config
 })

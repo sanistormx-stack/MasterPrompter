@@ -47,11 +47,9 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = 'Continue'
-          Write-Host "DIAG os $([Environment]::OSVersion.Version) $((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').ProductName) $((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').UBR)"
-          Add-Type -AssemblyName System.Runtime.WindowsRuntime
-          try { $m = [Windows.UI.Shell.TaskbarManager, Windows.UI.Shell, ContentType = WindowsRuntime]::GetDefault(); Write-Host "DIAG manager [$m] null=$($null -eq $m)" } catch { Write-Host "DIAG getdefault $($_.Exception.GetBaseException())" }
-          try { Write-Host "DIAG supported=$($m.IsSupported) allowed=$($m.IsPinningAllowed)" } catch { Write-Host "DIAG allowed $($_.Exception.GetBaseException().Message)" }
-          $m | Get-Member | ForEach-Object { Write-Host "DIAG member $($_.Name)" }
-          try { $op = $m.RequestPinCurrentAppAsync(); Write-Host "DIAG op $($op.GetType().FullName)" 
-            $asTask = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' } | Select-Object -First 1
-            $t = $asTask.MakeGenericMethod([bool]).Invoke($null, @($op)); $null = $t.Wait(5000); Write-Host "DIAG task $($t.Status) $($t.Result)" } catch { Write-Host "DIAG request $($_.Exception.GetBaseException().Message)" }
+          $k = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModel\LimitedAccessFeatures\com.microsoft.windows.taskbar.pin'
+          Write-Host "DIAG laf key exists=$(Test-Path $k) $((Get-ItemProperty $k -ErrorAction SilentlyContinue | Out-String) -replace '\s+',' ')"
+          Write-Host "DIAG explorer=$(@(Get-Process explorer -ErrorAction SilentlyContinue).Count) admin=$(([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrators'))"
+          $s = Add-Type -Name Shell -Namespace Diag -PassThru -MemberDefinition '[DllImport("shell32.dll", CharSet=CharSet.Unicode)] public static extern int SetCurrentProcessExplicitAppUserModelID(string id);'
+          Write-Host "DIAG setid $($s::SetCurrentProcessExplicitAppUserModelID('MasterPrompter.App'))"
+          try { $m = [Windows.UI.Shell.TaskbarManager, Windows.UI.Shell, ContentType = WindowsRuntime]::GetDefault(); Write-Host "DIAG with id: null=$($null -eq $m) allowed=$($m.IsPinningAllowed)" } catch { Write-Host "DIAG with id: $($_.Exception.GetBaseException().Message)" }

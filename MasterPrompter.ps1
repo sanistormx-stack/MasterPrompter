@@ -1817,7 +1817,7 @@ function Update-Part {
     $property = $script:PartProperties[$Kind]
     $custom = $script:Config.customColors["$Name.$Kind"]
     $key = $script:Parts[$Name].Colors[$Kind]
-    if ($script:Config.customColorsOn -and $custom) { $element.SetValue($property, (New-Brush $custom)) }
+    if ($script:Config.customColorsOn -and $custom) { $element.SetValue($property, [System.Windows.Media.Brush](New-Brush $custom)) }
     elseif ($key) { $element.SetResourceReference($property, "T.$key") }
     else { $element.ClearValue($property) }
 }
@@ -1828,9 +1828,10 @@ function Set-PartDefault {
     Update-Part $Name $Kind
 }
 
+# The casts matter: WPF rejects the wrapper PowerShell puts around function results
 function Update-Theme {
     $colors = $script:Themes[$script:Config.theme]
-    for ($i = 0; $i -lt $script:ThemeKeys.Count; $i++) { $script:Window.Resources["T.$($script:ThemeKeys[$i])"] = New-Brush $colors[$i] }
+    for ($i = 0; $i -lt $script:ThemeKeys.Count; $i++) { $script:Window.Resources["T.$($script:ThemeKeys[$i])"] = [System.Windows.Media.Brush](New-Brush $colors[$i]) }
     foreach ($name in $script:Parts.Keys) {
         foreach ($kind in @($script:Parts[$name].Colors.Keys)) { Update-Part $name $kind }
     }

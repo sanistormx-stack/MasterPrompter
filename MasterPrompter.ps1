@@ -171,6 +171,9 @@ $script:EnhanceSelectionLength = 0
 $script:ExternalSourceApp = ''
 $script:ExternalTarget = $null
 $script:ExternalChoice = $null
+$script:SideState = 'open'
+$script:SideReturn = $null
+$script:SlideStep = $null
 
 # Active modal UI registries (kept on $script: so PS 5.1 event handlers never lose scope)
 $script:ModelModalUI = $null
@@ -431,13 +434,14 @@ function Get-DefaultConfig {
         activeModelId    = $null
         activeCategoryId = 'auto'
         pinned           = $true
-        assistVisible    = $true
+        assistVisible    = $false
+        compactLayout    = $true
         snowEnabled      = $false
         window           = [ordered]@{
             left   = $null
             top    = $null
-            width  = 760
-            height = 560
+            width  = 460
+            height = 380
         }
         models           = @()
     }
@@ -463,13 +467,15 @@ function Load-Config {
             if ($loaded.PSObject.Properties['activeModelId']) { $cfg.activeModelId = if ($loaded.activeModelId) { [string]$loaded.activeModelId } else { $null } }
             if ($loaded.PSObject.Properties['activeCategoryId'] -and $loaded.activeCategoryId) { $cfg.activeCategoryId = [string]$loaded.activeCategoryId }
             if ($loaded.PSObject.Properties['pinned'] -and $null -ne $loaded.pinned) { $cfg.pinned = [bool]$loaded.pinned }
-            if ($loaded.PSObject.Properties['assistVisible'] -and $null -ne $loaded.assistVisible) { $cfg.assistVisible = [bool]$loaded.assistVisible }
+            # Sizes saved before the compact layout are too large for it
+            $isCompact = [bool]$loaded.PSObject.Properties['compactLayout']
+            if ($isCompact -and $loaded.PSObject.Properties['assistVisible'] -and $null -ne $loaded.assistVisible) { $cfg.assistVisible = [bool]$loaded.assistVisible }
             if ($loaded.PSObject.Properties['snowEnabled'] -and $null -ne $loaded.snowEnabled) { $cfg.snowEnabled = [bool]$loaded.snowEnabled }
             if ($loaded.PSObject.Properties['window'] -and $loaded.window) {
                 if ($loaded.window.PSObject.Properties['left'] -and $null -ne $loaded.window.left) { $cfg.window.left = [double]$loaded.window.left }
                 if ($loaded.window.PSObject.Properties['top'] -and $null -ne $loaded.window.top) { $cfg.window.top = [double]$loaded.window.top }
-                if ($loaded.window.PSObject.Properties['width'] -and $null -ne $loaded.window.width) { $cfg.window.width = [double]$loaded.window.width }
-                if ($loaded.window.PSObject.Properties['height'] -and $null -ne $loaded.window.height) { $cfg.window.height = [double]$loaded.window.height }
+                if ($isCompact -and $loaded.window.PSObject.Properties['width'] -and $null -ne $loaded.window.width) { $cfg.window.width = [double]$loaded.window.width }
+                if ($isCompact -and $loaded.window.PSObject.Properties['height'] -and $null -ne $loaded.window.height) { $cfg.window.height = [double]$loaded.window.height }
             }
             $mlist = New-Object System.Collections.Generic.List[object]
             if ($loaded.PSObject.Properties['models'] -and $loaded.models) {
@@ -502,7 +508,6 @@ function Load-Config {
         if ($loaded.PSObject.Properties['pinned'] -and $null -ne $loaded.pinned) { $cfg.pinned = [bool]$loaded.pinned }
         if ($loaded.PSObject.Properties['barLeft'] -and $null -ne $loaded.barLeft) { $cfg.window.left = [double]$loaded.barLeft }
         if ($loaded.PSObject.Properties['barTop'] -and $null -ne $loaded.barTop) { $cfg.window.top = [double]$loaded.barTop }
-        if ($loaded.PSObject.Properties['boxWidth'] -and $null -ne $loaded.boxWidth) { $cfg.window.width = [math]::Max(660, [double]$loaded.boxWidth) }
         if ($loaded.PSObject.Properties['modeId'] -and $loaded.modeId) {
             $oldMode = [string]$loaded.modeId
             $modeMap = @{ 'auto' = 'auto'; 'kickstart' = 'kickstart'; 'plugin' = 'tool-plugin'; 'brainstorm' = 'brainstorm'; 'bug' = 'bug-report'; 'general' = 'general' }
@@ -1168,10 +1173,10 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Master Prompter"
-        Width="800"
-        Height="580"
-        MinWidth="720"
-        MinHeight="540"
+        Width="460"
+        Height="380"
+        MinWidth="440"
+        MinHeight="330"
         WindowStyle="None"
         AllowsTransparency="True"
         Background="Transparent"
@@ -1315,6 +1320,25 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
                             <Trigger Property="IsEnabled" Value="False">
                                 <Setter Property="Opacity" Value="0.35"/>
                             </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="EdgeTabStyle" TargetType="Button">
+            <Setter Property="Background" Value="#7186FF"/>
+            <Setter Property="Foreground" Value="#FFFFFF"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd" Background="{TemplateBinding Background}" BorderBrush="#B7C3FF" BorderThickness="1" CornerRadius="10">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="#8E9FFF"/></Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="#FFFFFF"/></Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
                 </Setter.Value>
@@ -1526,15 +1550,23 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
         </Style>
     </Window.Resources>
 
-    <Grid Margin="12">
-        <Border x:Name="CardBorder" Background="#F6111621" BorderBrush="#2A3446" BorderThickness="1" CornerRadius="20">
+    <Grid ClipToBounds="True">
+    <Button x:Name="EdgeTab" Style="{StaticResource EdgeTabStyle}" Visibility="Collapsed" AutomationProperties.Name="Show Master Prompter">
+        <StackPanel>
+            <TextBlock x:Name="EdgeTabArrow" Text="‹" FontSize="22" FontWeight="Bold" HorizontalAlignment="Center" Margin="0,-6,0,4"/>
+            <TextBlock Text="M" FontSize="15" FontWeight="Bold" HorizontalAlignment="Center"/>
+        </StackPanel>
+    </Button>
+    <Grid x:Name="MainPanel" Margin="12">
+        <Grid.RenderTransform><TranslateTransform x:Name="MainPanelSlide"/></Grid.RenderTransform>
+        <Border x:Name="CardBorder" Background="#F6111621" BorderBrush="#2A3446" BorderThickness="1" CornerRadius="14">
             <Border.Effect>
                 <DropShadowEffect BlurRadius="30" ShadowDepth="6" Opacity="0.58" Color="#000000"/>
             </Border.Effect>
 
             <Grid>
                 <Grid.RowDefinitions>
-                    <RowDefinition Height="56"/>
+                    <RowDefinition Height="40"/>
                     <RowDefinition Height="*"/>
                     <RowDefinition Height="Auto"/>
                     <RowDefinition Height="Auto"/>
@@ -1547,54 +1579,51 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
                         <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
 
-                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="14,0,0,0">
-                        <Border Width="32" Height="32" CornerRadius="11" Background="#263454" BorderBrush="#3A4B75" BorderThickness="1" VerticalAlignment="Center">
-                            <TextBlock Text="M" Foreground="#A9B8FF" FontSize="16" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="8,0,0,0">
+                        <Border Width="22" Height="22" CornerRadius="7" Background="#263454" BorderBrush="#3A4B75" BorderThickness="1" VerticalAlignment="Center">
+                            <TextBlock Text="M" Foreground="#A9B8FF" FontSize="12" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                         </Border>
-                        <StackPanel VerticalAlignment="Center" Margin="11,0,0,0">
-                            <TextBlock Text="Master Prompter" Foreground="#F0F3FA" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center"/>
-                        </StackPanel>
-                        <Border Width="1" Height="25" Background="#293244" Margin="16,0,12,0" VerticalAlignment="Center"/>
-                        <Border x:Name="StatusDot" Width="7" Height="7" CornerRadius="4" Background="#59D6A0" Margin="0,0,7,0" VerticalAlignment="Center"/>
-                        <TextBlock x:Name="StatusHint" Text="" Foreground="#A5AFC2" FontSize="11" VerticalAlignment="Center"
-                                   TextTrimming="CharacterEllipsis" MaxWidth="220" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+                        <TextBlock Text="Master Prompter" Foreground="#F0F3FA" FontSize="12.5" FontWeight="SemiBold" VerticalAlignment="Center" Margin="8,0,0,0"/>
                     </StackPanel>
 
-                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,9,0">
-                        <Button x:Name="AssistToggleBtn" Style="{StaticResource GhostIconBtn}" Height="30" MinWidth="62" Margin="0,0,4,0" ToolTip="Toggle Intent &amp; Suggestions panel">
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,4,0">
+                        <Button x:Name="AssistToggleBtn" Style="{StaticResource GhostIconBtn}" Height="26" ToolTip="Toggle Intent &amp; Suggestions panel">
                             <StackPanel Orientation="Horizontal">
                                 <TextBlock Text="✦" Foreground="#9BAAFF" FontSize="11" Margin="0,0,5,0"/>
                                 <TextBlock x:Name="AssistToggleLabel" Text="Assist" FontSize="11"/>
                             </StackPanel>
                         </Button>
-                        <Button x:Name="SnowToggleBtn" Style="{StaticResource GhostIconBtn}" Height="30" Margin="0,0,2,0"
+                        <Button x:Name="SnowToggleBtn" Style="{StaticResource GhostIconBtn}" Height="26"
                                 Focusable="True"
                                 AutomationProperties.Name="Toggle Snow"
                                 AutomationProperties.HelpText="Toggle falling snow overlay on the Master Prompter window"
                                 ToolTip="Toggle Snow (❄)">
                             <TextBlock x:Name="SnowToggleLabel" Text="❄" FontSize="12"/>
                         </Button>
-                        <Button x:Name="PinBtn" Style="{StaticResource GhostIconBtn}" Height="30" MinWidth="48" Margin="0,0,2,0">
+                        <Button x:Name="PinBtn" Style="{StaticResource GhostIconBtn}" Height="26">
                             <TextBlock Text="Pin" FontSize="11" FontWeight="SemiBold"/>
                         </Button>
-                        <Button x:Name="ManageModelsBtn" Style="{StaticResource GhostIconBtn}" Height="30" Margin="0,0,5,0" ToolTip="Manage saved models &amp; settings">
+                        <Button x:Name="ManageModelsBtn" Style="{StaticResource GhostIconBtn}" Height="26" ToolTip="Manage saved models &amp; settings">
                             <TextBlock Text="⚙" FontSize="12.5"/>
                         </Button>
-                        <Border Width="1" Height="20" Background="#293244" Margin="0,0,5,0" VerticalAlignment="Center"/>
-                        <Button x:Name="HideBtn" Style="{StaticResource GhostIconBtn}" Height="30" Margin="0,0,1,0" ToolTip="Minimize to taskbar">
+                        <Button x:Name="SideHideBtn" Style="{StaticResource GhostIconBtn}" Height="26" Background="#263454" Margin="3,0"
+                                AutomationProperties.Name="Hide to the side of the screen" ToolTip="Slide to the side of the screen">
+                            <TextBlock x:Name="SideHideLabel" Text="Hide ›" Foreground="#C9D3FF" FontSize="11" FontWeight="SemiBold"/>
+                        </Button>
+                        <Button x:Name="HideBtn" Style="{StaticResource GhostIconBtn}" Height="26" ToolTip="Minimize to taskbar">
                             <TextBlock Text="–" FontSize="14" Margin="0,-2,0,0"/>
                         </Button>
-                        <Button x:Name="CloseBtn" Style="{StaticResource GhostIconBtn}" Height="30" ToolTip="Exit Master Prompter">
+                        <Button x:Name="CloseBtn" Style="{StaticResource GhostIconBtn}" Height="26" ToolTip="Exit Master Prompter">
                             <TextBlock Text="×" FontSize="15" Margin="0,-1,0,0"/>
                         </Button>
                     </StackPanel>
                 </Grid>
 
                 <!-- Prompt Composer Box -->
-                <Border Grid.Row="1" Margin="18,0,18,14" Background="#131923" BorderBrush="#253044" BorderThickness="1" CornerRadius="15" Padding="16,12,14,12">
+                <Border Grid.Row="1" Margin="10,0,10,8" Background="#131923" BorderBrush="#253044" BorderThickness="1" CornerRadius="10" Padding="10,6,6,6">
                     <Grid>
                         <Grid.RowDefinitions>
-                            <RowDefinition Height="28"/>
+                            <RowDefinition Height="24"/>
                             <RowDefinition Height="*"/>
                         </Grid.RowDefinitions>
                         <Grid Grid.Row="0">
@@ -1602,38 +1631,45 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
-                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                <Border Width="6" Height="6" CornerRadius="3" Background="#8295FF" Margin="0,0,8,0" VerticalAlignment="Center"/>
-                                <TextBlock Text="YOUR PROMPT" Foreground="#AAB5CA" FontSize="10" FontWeight="SemiBold" VerticalAlignment="Center"/>
-                            </StackPanel>
+                            <DockPanel VerticalAlignment="Center">
+                                <Border x:Name="StatusDot" Width="7" Height="7" CornerRadius="4" Background="#59D6A0" Margin="0,0,7,0" VerticalAlignment="Center"/>
+                                <TextBlock x:Name="StatusHint" Text="" Foreground="#A5AFC2" FontSize="11" VerticalAlignment="Center"
+                                           Margin="0,0,8,0" TextTrimming="CharacterEllipsis"/>
+                            </DockPanel>
                             <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                                <Button x:Name="ClearBtn" Style="{StaticResource PillBtn}" Height="24" Padding="8,0"
+                                <Button x:Name="UndoBtn" Style="{StaticResource PillBtn}" Width="26" Height="22" IsEnabled="False" Margin="0,0,4,0" Padding="0" ToolTip="Undo back to previous draft">
+                                <TextBlock Text="↩" FontSize="11"/>
+                            </Button>
+                                <Button x:Name="RedoBtn" Style="{StaticResource PillBtn}" Width="26" Height="22" IsEnabled="False" Margin="0,0,4,0" Padding="0" ToolTip="Redo the last undone draft change">
+                                <TextBlock Text="↪" FontSize="11"/>
+                            </Button>
+                                <Button x:Name="ClearBtn" Style="{StaticResource PillBtn}" Height="22" Padding="8,0"
                                         Foreground="#F3A0AA" AutomationProperties.Name="Clear this draft text"
                                         ToolTip="Clear only the text in this draft. Models, settings, and categories stay unchanged.">
                                     <StackPanel Orientation="Horizontal">
                                         <TextBlock Text="⌫" FontSize="11" Margin="0,0,4,0"/>
-                                        <TextBlock Text="Clear draft" FontSize="10"/>
+                                        <TextBlock Text="Clear" FontSize="10"/>
                                     </StackPanel>
                                 </Button>
                             </StackPanel>
                         </Grid>
-                        <Grid Grid.Row="1" Margin="0,7,0,0">
+                        <Grid Grid.Row="1" Margin="0,4,0,0">
                             <TextBlock x:Name="PlaceholderText"
                                        Text="Write a rough prompt. Add details, constraints, or the outcome you want."
-                                       Foreground="#748198" FontSize="14" TextWrapping="Wrap" IsHitTestVisible="False" Margin="2,2,10,0"/>
+                                       Foreground="#748198" FontSize="13" TextWrapping="Wrap" IsHitTestVisible="False" Margin="2,2,10,0"/>
                             <TextBox x:Name="PromptBox" Background="Transparent" Foreground="#EDF1FA" CaretBrush="#A9B8FF"
-                                     SelectionBrush="#465B91" BorderThickness="0" FontSize="14" AcceptsReturn="True"
+                                     SelectionBrush="#465B91" BorderThickness="0" FontSize="13" AcceptsReturn="True"
                                      TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" Padding="1,2,4,2"/>
                         </Grid>
                     </Grid>
                 </Border>
 
                 <!-- Green pulse when a result is ready; an overlay, so nothing moves -->
-                <Border x:Name="DoneGlow" Grid.Row="1" Margin="18,0,18,14" BorderBrush="#59D6A0" BorderThickness="2" CornerRadius="15"
+                <Border x:Name="DoneGlow" Grid.Row="1" Margin="10,0,10,8" BorderBrush="#59D6A0" BorderThickness="2" CornerRadius="10"
                         Opacity="0" IsHitTestVisible="False"/>
 
                 <!-- Intent & Suggestion Panel -->
-                <Border x:Name="AssistPanel" Grid.Row="2" Margin="18,0,18,12" Background="#121822" BorderBrush="#253044" BorderThickness="1" CornerRadius="13" Padding="12,8,10,9">
+                <Border x:Name="AssistPanel" Grid.Row="2" Margin="10,0,10,8" Background="#121822" BorderBrush="#253044" BorderThickness="1" CornerRadius="10" Padding="8,4,4,4">
                     <Grid>
                         <Grid.RowDefinitions>
                             <RowDefinition Height="Auto"/>
@@ -1657,51 +1693,44 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
                                 </Button>
                             </StackPanel>
                         </Grid>
-                        <WrapPanel x:Name="SuggestionChips" Grid.Row="1" Margin="0,6,0,0"/>
+                        <ScrollViewer Grid.Row="1" MaxHeight="54" Margin="0,3,0,0" VerticalScrollBarVisibility="Auto">
+                            <WrapPanel x:Name="SuggestionChips"/>
+                        </ScrollViewer>
                     </Grid>
                 </Border>
 
                 <!-- Bottom controls -->
-                <StackPanel Grid.Row="3" Margin="18,0,18,18">
-                    <Grid Margin="0,0,0,8">
-                        <!-- Context controls -->
-                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Left">
-                            <ComboBox x:Name="CategoryCombo" Style="{StaticResource PickerCombo}" MinWidth="118" MaxWidth="148" Margin="0,0,7,0"
-                                      ToolTip="Starter &amp; custom categories (+ Create New...)"/>
-                            <ComboBox x:Name="ModelCombo" Style="{StaticResource PickerCombo}" MinWidth="158" MaxWidth="220" Margin="0,0,7,0"
-                                      ToolTip="Active connected model (no re-entering keys)"/>
-                            <Button x:Name="NewModelBtn" Style="{StaticResource PillBtn}" Height="36" Padding="10,0" ToolTip="Connect a new provider + model">
-                                <TextBlock x:Name="NewModelLabel" Text="+ Model"/>
-                            </Button>
-                        </StackPanel>
-                        <!-- Draft actions -->
-                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
-                            <Button x:Name="UndoBtn" Style="{StaticResource PillBtn}" Width="38" Height="36" IsEnabled="False" Margin="0,0,6,0" Padding="0" ToolTip="Undo back to previous draft">
-                                <TextBlock Text="↩" FontSize="13"/>
-                            </Button>
-                            <Button x:Name="RedoBtn" Style="{StaticResource PillBtn}" Width="38" Height="36" IsEnabled="False" Margin="0,0,7,0" Padding="0" ToolTip="Redo the last undone draft change">
-                                <TextBlock Text="↪" FontSize="13"/>
-                            </Button>
-                            <Button x:Name="CopyBtn" Style="{StaticResource CopyBtnStyle}" Height="36" MinWidth="104" Padding="13,0" ToolTip="Copy prompt to clipboard">
-                                <TextBlock x:Name="CopyLabel" Text="Copy"/>
-                            </Button>
-                        </StackPanel>
+                <StackPanel Grid.Row="3" Margin="10,0,10,10">
+                    <Grid Margin="0,0,0,6">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="2*"/>
+                            <ColumnDefinition Width="3*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <ComboBox x:Name="CategoryCombo" Style="{StaticResource PickerCombo}" Height="28" Margin="0,0,6,0"
+                                  ToolTip="Starter &amp; custom categories (+ Create New...)"/>
+                        <ComboBox x:Name="ModelCombo" Grid.Column="1" Style="{StaticResource PickerCombo}" Height="28" Margin="0,0,6,0"
+                                  ToolTip="Active connected model (no re-entering keys)"/>
+                        <Button x:Name="NewModelBtn" Grid.Column="2" Style="{StaticResource PillBtn}" Height="28" ToolTip="Connect a new provider + model">
+                            <TextBlock x:Name="NewModelLabel" Text="+ Model"/>
+                        </Button>
                     </Grid>
 
                     <!-- Rewrite the draft above -->
-                    <Grid>
+                    <Grid Margin="0,0,0,6">
                         <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
                             <ColumnDefinition Width="2*"/>
+                            <ColumnDefinition Width="3*"/>
+                            <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
-                        <Button x:Name="RephraseBtn" Style="{StaticResource PillBtn}" Grid.Column="0" Height="38" Margin="0,0,7,0" Padding="12,0"
+                        <Button x:Name="RephraseBtn" Style="{StaticResource PillBtn}" Grid.Column="0" Height="32" Margin="0,0,6,0" Padding="6,0"
                                 AutomationProperties.Name="Rephrase current prompt" ToolTip="Rephrase the current text while preserving its meaning">
                             <StackPanel Orientation="Horizontal">
                                 <TextBlock Text="↻" Foreground="#A9B8FF" FontSize="13" Margin="0,0,5,0"/>
                                 <TextBlock Text="Rephrase"/>
                             </StackPanel>
                         </Button>
-                        <Button x:Name="EnhanceBtn" Grid.Column="1" Style="{StaticResource SendBtn}" ToolTip="Analyze intent &amp; rewrite inside this box — nothing gets sent (Ctrl+Enter)">
+                        <Button x:Name="EnhanceBtn" Grid.Column="1" Style="{StaticResource SendBtn}" Height="32" MinWidth="0" Margin="0,0,6,0" Padding="6,0" ToolTip="Analyze intent &amp; rewrite inside this box — nothing gets sent (Ctrl+Enter)">
                             <StackPanel Orientation="Horizontal">
                                 <TextBlock x:Name="EnhanceLabel" Text="Master Prompter"/>
                                 <TextBlock x:Name="EnhanceArrow" Text=" ↵" Opacity="0.65" FontWeight="Normal"/>
@@ -1709,26 +1738,29 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
                                              Visibility="Collapsed" Foreground="#E5E9FF" Background="#4C5B9B"/>
                             </StackPanel>
                         </Button>
+                        <Button x:Name="CopyBtn" Style="{StaticResource CopyBtnStyle}" Grid.Column="2" Height="32" MinWidth="76" Padding="8,0" ToolTip="Copy prompt to clipboard">
+                            <TextBlock x:Name="CopyLabel" Text="Copy"/>
+                        </Button>
                     </Grid>
 
                     <!-- Rewrite text from the app used last -->
-                    <Grid Margin="0,8,0,0">
+                    <Grid>
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto"/>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="3*"/>
+                            <ColumnDefinition Width="4*"/>
+                            <ColumnDefinition Width="5*"/>
                         </Grid.ColumnDefinitions>
-                        <TextBlock Text="FROM OTHER APP" Foreground="#91D9C0" FontSize="10" FontWeight="SemiBold" VerticalAlignment="Center" Margin="2,0,12,0"/>
-                        <Button x:Name="ExternalRephraseBtn" Style="{StaticResource PillBtn}" Grid.Column="1" Height="36" Margin="0,0,7,0"
+                        <TextBlock Foreground="#91D9C0" FontSize="9.5" FontWeight="SemiBold" VerticalAlignment="Center" Margin="2,0,8,0">FROM<LineBreak/>OTHER APP</TextBlock>
+                        <Button x:Name="ExternalRephraseBtn" Style="{StaticResource PillBtn}" Grid.Column="1" Height="28" Margin="0,0,6,0"
                                 AutomationProperties.Name="Rephrase text from other app" ToolTip="Rephrases the text in the app you used last. No copying needed.">
                             <TextBlock Text="Rephrase"/>
                         </Button>
-                        <Button x:Name="ExternalEnhanceBtn" Style="{StaticResource PillBtn}" Grid.Column="2" Height="36" Margin="0,0,7,0"
+                        <Button x:Name="ExternalEnhanceBtn" Style="{StaticResource PillBtn}" Grid.Column="2" Height="28" Margin="0,0,6,0"
                                 AutomationProperties.Name="Master Prompt text from other app" ToolTip="Runs Master Prompter on the text in the app you used last. No copying needed.">
                             <TextBlock Text="Master Prompt"/>
                         </Button>
-                        <Button x:Name="PutBackBtn" Style="{StaticResource PillBtn}" Grid.Column="3" Height="36" IsEnabled="False"
+                        <Button x:Name="PutBackBtn" Style="{StaticResource PillBtn}" Grid.Column="3" Height="28" IsEnabled="False"
                                 ToolTipService.ShowOnDisabled="True" ToolTip="First use Rephrase or Master Prompt on text from another app.">
                             <TextBlock Text="Copy Back to App"/>
                         </Button>
@@ -1751,6 +1783,7 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
                         Visibility="Collapsed" Panel.ZIndex="10"/>
             </Grid>
         </Border>
+    </Grid>
     </Grid>
 </Window>
 '@
@@ -1793,6 +1826,12 @@ $script:NewModelBtn = $script:Window.FindName('NewModelBtn')
 $script:UndoBtn = $script:Window.FindName('UndoBtn')
 $script:RedoBtn = $script:Window.FindName('RedoBtn')
 $script:CopyBtn = $script:Window.FindName('CopyBtn')
+$script:MainPanel = $script:Window.FindName('MainPanel')
+$script:MainPanelSlide = $script:Window.FindName('MainPanelSlide')
+$script:EdgeTab = $script:Window.FindName('EdgeTab')
+$script:EdgeTabArrow = $script:Window.FindName('EdgeTabArrow')
+$script:SideHideBtn = $script:Window.FindName('SideHideBtn')
+$script:SideHideLabel = $script:Window.FindName('SideHideLabel')
 $script:ClearBtn = $script:Window.FindName('ClearBtn')
 $script:RephraseBtn = $script:Window.FindName('RephraseBtn')
 $script:ExternalRephraseBtn = $script:Window.FindName('ExternalRephraseBtn')
@@ -2038,11 +2077,7 @@ function Sync-ActionButtonUI {
     $script:PromptBox.IsReadOnly = $false
     $script:PlaceholderText.Text = 'Write a rough prompt. Add details, constraints, or the outcome you want.'
     $script:EnhanceArrow.Visibility = 'Visible'
-    if ($script:Window.ActualWidth -lt 580 -and $script:Window.ActualWidth -gt 0) {
-        $script:EnhanceLabel.Text = 'MP'
-    } else {
-        $script:EnhanceLabel.Text = 'Master Prompter'
-    }
+    $script:EnhanceLabel.Text = 'Master Prompter'
 }
 
 function Find-DescendantScrollViewer {
@@ -3431,7 +3466,98 @@ function New-TrayIcon {
     return [System.Drawing.Icon]::FromHandle($bmp.GetHicon())
 }
 
+# Work area of the screen the window is on, in WPF units
+function Get-ScreenArea {
+    $hwnd = (New-Object System.Windows.Interop.WindowInteropHelper($script:Window)).Handle
+    $area = [System.Windows.Forms.Screen]::FromHandle($hwnd).WorkingArea
+    $toWpf = [System.Windows.PresentationSource]::FromVisual($script:Window).CompositionTarget.TransformFromDevice
+    return New-Object System.Windows.Rect(
+        $toWpf.Transform((New-Object System.Windows.Point($area.Left, $area.Top))),
+        $toWpf.Transform((New-Object System.Windows.Point($area.Right, $area.Bottom))))
+}
+
+function Get-NearestSide {
+    $area = Get-ScreenArea
+    if ($script:Window.Left + $script:Window.ActualWidth / 2 -lt $area.Left + $area.Width / 2) { return 'left' }
+    return 'right'
+}
+
+function Sync-SideUI {
+    $script:SideHideLabel.Text = if ((Get-NearestSide) -eq 'left') { '‹ Hide' } else { 'Hide ›' }
+}
+
+# Animates one property, then leaves the final value in place and runs the next step
+function Start-Slide {
+    param($Target, $Property, [double]$To, [scriptblock]$Next)
+    $ms = if ([System.Windows.SystemParameters]::ClientAreaAnimation) { 170 } else { 1 }
+    $slide = New-Object System.Windows.Media.Animation.DoubleAnimation($To, [TimeSpan]::FromMilliseconds($ms))
+    $slide.EasingFunction = New-Object System.Windows.Media.Animation.CubicEase
+    $script:SlideStep = @{ Target = $Target; Property = $Property; To = $To; Next = $Next }
+    $slide.Add_Completed({
+        $step = $script:SlideStep
+        $step.Target.BeginAnimation($step.Property, $null)
+        $step.Target.SetValue($step.Property, $step.To)
+        & $step.Next
+    })
+    $Target.BeginAnimation($Property, $slide)
+}
+
+# The panel slides within its own window, so it never shows up on a second screen next to this one
+function Hide-ToSide {
+    if ($script:SideState -ne 'open') { return }
+    $script:SideState = 'moving'
+    $side = Get-NearestSide
+    $area = Get-ScreenArea
+    $width = $script:Window.ActualWidth
+    $script:SideReturn = @{
+        Side = $side; Area = $area; Left = $script:Window.Left; Top = $script:Window.Top
+        Width = $script:Window.Width; Height = $script:Window.Height; MinWidth = $script:Window.MinWidth; MinHeight = $script:Window.MinHeight
+        EdgeLeft = if ($side -eq 'left') { $area.Left } else { $area.Right - $width }
+        Offset = if ($side -eq 'left') { -$width } else { $width }
+    }
+    Start-Slide $script:Window ([System.Windows.Window]::LeftProperty) $script:SideReturn.EdgeLeft {
+        Start-Slide $script:MainPanelSlide ([System.Windows.Media.TranslateTransform]::XProperty) $script:SideReturn.Offset {
+            $r = $script:SideReturn
+            $isLeft = $r.Side -eq 'left'
+            $script:MainPanel.Visibility = 'Collapsed'
+            $script:Window.MinWidth = 0; $script:Window.MinHeight = 0
+            $script:Window.Width = 30; $script:Window.Height = 96
+            $script:Window.Left = if ($isLeft) { $r.Area.Left } else { $r.Area.Right - 30 }
+            $script:Window.Top = [math]::Max($r.Area.Top, [math]::Min($r.Area.Bottom - 96, $r.Top + ($r.Height - 96) / 2))
+            $script:EdgeTabArrow.Text = if ($isLeft) { '›' } else { '‹' }
+            $script:EdgeTab.Visibility = 'Visible'
+            $script:EdgeTab.ApplyTemplate() | Out-Null
+            $script:EdgeTab.Template.FindName('Bd', $script:EdgeTab).CornerRadius = if ($isLeft) {
+                New-Object System.Windows.CornerRadius(0, 10, 10, 0) } else { New-Object System.Windows.CornerRadius(10, 0, 0, 10) }
+            # The tab has to stay reachable, even when the window is not pinned
+            $script:Window.Topmost = $true
+            $script:SideState = 'hidden'
+        }
+    }
+}
+
+function Show-FromSide {
+    if ($script:SideState -ne 'hidden') { return }
+    $script:SideState = 'moving'
+    $r = $script:SideReturn
+    $script:EdgeTab.Visibility = 'Collapsed'
+    $script:Window.Left = $r.EdgeLeft; $script:Window.Top = $r.Top
+    $script:Window.Width = $r.Width; $script:Window.Height = $r.Height
+    $script:Window.MinWidth = $r.MinWidth; $script:Window.MinHeight = $r.MinHeight
+    $script:MainPanel.Visibility = 'Visible'
+    Start-Slide $script:MainPanelSlide ([System.Windows.Media.TranslateTransform]::XProperty) 0 {
+        Start-Slide $script:Window ([System.Windows.Window]::LeftProperty) $script:SideReturn.Left {
+            $script:SideState = 'open'
+            Sync-PinUI
+            Sync-SideUI
+            $script:Window.Activate() | Out-Null
+            $script:PromptBox.Focus() | Out-Null
+        }
+    }
+}
+
 function Toggle-MainWindow {
+    if ($script:SideState -eq 'hidden' -and $script:Window.WindowState -ne [System.Windows.WindowState]::Minimized) { Show-FromSide; return }
     if ($script:Window.IsVisible -and $script:Window.WindowState -ne [System.Windows.WindowState]::Minimized) {
         $script:Window.WindowState = [System.Windows.WindowState]::Minimized
     } else {
@@ -3573,6 +3699,7 @@ $script:HeaderBar.Add_MouseLeftButtonDown({
     $script:Config.window.left = [math]::Round($script:Window.Left, 0)
     $script:Config.window.top = [math]::Round($script:Window.Top, 0)
     Save-Config
+    Sync-SideUI
 })
 
 $script:ResizeThumb.Add_DragDelta({
@@ -3607,19 +3734,21 @@ $script:SnowToggleBtn.Add_Click({
     }
 })
 
-$script:AssistToggleBtn.Add_Click({
+# The window grows for the Assist panel, so the text keeps its space
+function Switch-Assist {
     $script:AssistVisible = -not $script:AssistVisible
+    $change = if ($script:AssistVisible) { 94 } else { -94 }
+    $script:Window.Height = [math]::Max($script:Window.MinHeight, $script:Window.Height + $change)
+    $script:Config.window.height = [math]::Round($script:Window.Height, 0)
     $script:Config.assistVisible = $script:AssistVisible
     Save-Config
     Sync-AssistUI
     if ($script:AssistVisible) { Update-SuggestionPanel }
-})
-$script:DismissAssistBtn.Add_Click({
-    $script:AssistVisible = $false
-    $script:Config.assistVisible = $false
-    Save-Config
-    Sync-AssistUI
-})
+}
+$script:AssistToggleBtn.Add_Click({ Switch-Assist })
+$script:DismissAssistBtn.Add_Click({ Switch-Assist })
+$script:SideHideBtn.Add_Click({ Hide-ToSide })
+$script:EdgeTab.Add_Click({ Show-FromSide })
 $script:ReanalyzeBtn.Add_Click({ Update-SuggestionPanel; Set-Status -Text 'Intent updated' -Tone 'ok' -ResetAfterMs 1200 })
 
 $script:PinBtn.Add_Click({ $script:Config.pinned = -not [bool]$script:Config.pinned; Sync-PinUI; Save-Config })
@@ -3732,6 +3861,7 @@ $script:Window.Add_Loaded({
     Load-DraftText
     $script:PollTimer.Start()
     Sync-ActionButtonUI
+    Sync-SideUI
     Update-SuggestionPanel
     Sync-SnowUI
     $script:PromptBox.Focus() | Out-Null

@@ -96,7 +96,7 @@ New-Item -ItemType Directory $temp | Out-Null
 Copy-Item (Join-Path $repo 'categories.json') $temp
 
 # A saved local model keeps the first-launch dialog from opening
-'{"version":3,"activeModelId":"m","models":[{"id":"m","provider":"ollama","modelName":"test"},{"broken":true}]}' |
+'{"version":3,"activeModelId":"m","assistVisible":true,"window":{"width":800,"height":580},"models":[{"id":"m","provider":"ollama","modelName":"test"},{"broken":true}]}' |
     Set-Content (Join-Path $temp 'config.json') -Encoding ASCII
 
 $source = [System.IO.File]::ReadAllText((Join-Path $repo 'MasterPrompter.ps1'))
@@ -115,6 +115,7 @@ try {
     Check 'window opens' $script:Window.IsLoaded
 
     # Settings and keys
+    Check 'old settings open at the compact size' ($script:Window.Width -eq 460 -and $script:Window.Height -eq 380)
     Check 'broken model entry is skipped' (@($script:Config.models).Count -eq 1)
     $stored = Protect-ApiKey 'secret-key'
     Check 'API key is not stored as plain text' ($stored -notmatch 'secret-key')
@@ -145,12 +146,39 @@ try {
     Wait-Ui 1500
     Check 'green pulse fades out' ($script:DoneGlow.Opacity -eq 0)
 
+    # Assist and hide to side
+    $before = $script:Window.Height
+    Switch-Assist; Wait-Ui 400
+    Check 'window grows for the Assist panel' ($script:Window.Height -gt $before -and $script:AssistPanel.IsVisible)
+    Save-Screenshot 'assist-open'
+    Switch-Assist; Wait-Ui 400
+    Check 'window shrinks when Assist closes' ($script:Window.Height -eq $before)
+    $area = Get-ScreenArea
+    $script:Config.pinned = $false; Sync-PinUI
+    foreach ($side in 'left', 'right') {
+        $script:Window.Left = if ($side -eq 'left') { $area.Left + 40 } else { $area.Right - 520 }
+        Wait-Ui 100
+        $place = $script:Window.Left, $script:Window.Top, $script:Window.ActualWidth, $script:Window.ActualHeight
+        Hide-ToSide; Wait-Ui 700
+        $edge = if ($side -eq 'left') { $script:Window.Left -eq $area.Left } else { [math]::Abs($script:Window.Left + $script:Window.ActualWidth - $area.Right) -lt 1 }
+        Check "hides to the $side with a visible tab" ($edge -and $script:EdgeTab.IsVisible -and $script:Window.ActualWidth -le 40 -and -not $script:MainPanel.IsVisible)
+        Check "tab on the $side stays on top" $script:Window.Topmost
+        Save-Screenshot "tab-$side"
+        Show-FromSide; Wait-Ui 700
+        $now = $script:Window.Left, $script:Window.Top, $script:Window.ActualWidth, $script:Window.ActualHeight
+        Check "comes back from the $side to the same place and size" (($now -join ' ') -eq ($place -join ' ') -and $script:MainPanel.IsVisible)
+        Check "pin setting is kept after the $side" (-not $script:Window.Topmost)
+    }
+
     # Layout and pin button
-    foreach ($size in @(720, 540), @(800, 580)) {
+    foreach ($size in @(440, 330), @(460, 380)) {
         $script:Window.Width = $size[0]; $script:Window.Height = $size[1]; Wait-Ui 300
-        foreach ($name in 'CategoryCombo', 'ModelCombo', 'NewModelBtn', 'UndoBtn', 'CopyBtn', 'RephraseBtn', 'EnhanceBtn', 'ClearBtn', 'ExternalRephraseBtn', 'ExternalEnhanceBtn', 'PutBackBtn') {
+        foreach ($name in 'CategoryCombo', 'ModelCombo', 'NewModelBtn', 'UndoBtn', 'CopyBtn', 'RephraseBtn', 'EnhanceBtn', 'ClearBtn', 'ExternalRephraseBtn', 'ExternalEnhanceBtn', 'PutBackBtn', 'RedoBtn', 'SideHideBtn', 'CloseBtn') {
             $control = $script:Window.FindName($name)
             $clip = [System.Windows.Controls.Primitives.LayoutInformation]::GetLayoutClip($control)
+            # Text wider than its button is clipped inside the button, not on it
+            $content = [System.Windows.Media.VisualTreeHelper]::GetDescendantBounds($control)
+            if ($control -is [System.Windows.Controls.Button] -and $content.Width -gt $control.ActualWidth + 12) { $clip = $content }
             Check "$name is not cut off at $($size -join 'x')" ($null -eq $clip)
         }
         Save-Screenshot "pinned-$($size -join 'x')"

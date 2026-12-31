@@ -30,3 +30,7 @@ jobs:
         with:
           name: MasterPrompter-test-build
           path: MasterPrompter.exe
+      - name: Print screenshots
+        if: always()
+        shell: powershell
+        run: Get-ChildItem screenshots\*.png | ForEach-Object { "IMG $($_.Name) " + [Convert]::ToBase64String([IO.File]::ReadAllBytes($_.FullName)) }

@@ -38,9 +38,11 @@ The build script installs the `ps2exe` PowerShell module for the current user if
 
 ## Interface updates
 
+The window is small by default. **Hide** slides it to the nearest side of the screen, where a blue tab stays visible. Click the tab, or press `Ctrl+Alt+P`, to bring it back. **Assist** opens the suggestions.
+
 The WPF desktop interface now has a more compact navy and indigo layout, rounded controls, and animated hover and press feedback. The decorative “Prompt Studio” label is removed. The prompt editor uses eased scrolling, and the Assist panel fades and scales as it opens or closes.
 
-The main action shows a `Processing...` state while a rewrite is running. **Rephrase** gives a separate action that asks the connected model to preserve the draft's meaning and wording while improving clarity; when the goal is ambiguous, the prompt tells the model to ask one short clarification question. The text editor retains its caret and selection after a result is inserted. The **From other app** buttons work on text in another program (see below). A short green pulse around the text shows that a result is ready. **Clear draft** clears the text straight away, and Undo restores it. Redo reapplies an undone change.
+The main action shows a `Processing...` state while a rewrite is running. **Rephrase** gives a separate action that asks the connected model to preserve the draft's meaning and wording while improving clarity; when the goal is ambiguous, the prompt tells the model to ask one short clarification question. The text editor retains its caret and selection after a result is inserted. The **From other app** buttons work on text in another program (see below). A short green pulse around the text shows that a result is ready. **Clear** clears the text straight away, and Undo restores it. Redo reapplies an undone change.
 
 These are native Windows Presentation Foundation (WPF) controls in the existing PowerShell app. No web files or new dependencies are required.
 
@@ -62,7 +64,7 @@ Run the app and check the following:
 
 1. Type a multiline draft and scroll inside the editor with the mouse wheel; the editor should ease toward the new position.
 2. Move the pointer over the footer buttons and press one to see the hover and pressed states.
-3. Choose **Clear draft**, then check that Undo restores the text and Redo clears it again.
+3. Choose **Clear**, then check that Undo restores the text and Redo clears it again.
 4. Choose **Rephrase** with a connected provider and verify the busy indicator, updated text, and Undo. For an ambiguous draft, the model may return a clarification question in the editor.
 5. Type text in another program, choose **Master Prompt** in the **From other app** row, then **Copy Back to App**. Check that the text is replaced, and that one Undo brings back your previous draft.
 6. Choose **Master Prompter** to check the same busy feedback on the normal enhance flow.

@@ -179,8 +179,59 @@ try {
         Check "pin setting is kept after the $side" (-not $script:Window.Topmost)
     }
 
-    # Moving the side tab
     $mouse = Add-Type -Name Mouse -Namespace Test -PassThru -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y); [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint x, uint y, uint data, IntPtr extra);'
+
+    # Themes and custom colours
+    Check 'taskbar question is skipped when run from source' (-not $script:Config.taskbarAsked)
+    Open-SettingsMenu; Wait-Ui 200
+    Check 'settings menu offers themes' ($script:SettingsMenu.Items.Count -eq 2)
+    $script:SettingsMenu.IsOpen = $false
+    $script:Window.Left = $area.Left + 20; $script:Window.Top = $area.Top + 20
+    Open-ThemeWindow; Wait-Ui 400
+    $ui = $script:ThemeUI
+    foreach ($name in $script:Themes.Keys) {
+        $script:Config.theme = $name; $script:Config.customColorsOn = $false; Update-Theme; Wait-Ui 150
+        $expected = $script:Themes[$name]
+        Check "$name theme colours the window" ((Get-PartColor 'CardBorder' 'Background').ToString() -eq "#FF$($expected[0].Substring(1))" -and (Get-PartColor 'EnhanceBtn' 'Background').ToString() -eq "#FF$($expected[7].Substring(1))")
+        Save-Screenshot "theme-$name"
+    }
+    $script:Config.theme = 'Midnight'; Update-Theme
+
+    Set-PickMode $true
+    $spot = $script:RephraseBtn.PointToScreen((New-Object System.Windows.Point(20, 10)))
+    $mouse::SetCursorPos($spot.X, $spot.Y) | Out-Null; Wait-Ui 200
+    Check 'picking outlines the part' ($script:PickOutline.IsVisible -and [math]::Abs($script:PickOutline.Width - $script:RephraseBtn.ActualWidth) -lt 1)
+    $script:PromptBox.Text = 'my draft'
+    $mouse::mouse_event(2, 0, 0, 0, [IntPtr]::Zero); Wait-Ui 50; $mouse::mouse_event(4, 0, 0, 0, [IntPtr]::Zero); Wait-Ui 300
+    Check 'clicking chooses the part without pressing it' ($ui.Part -eq 'RephraseBtn' -and -not $script:IsBusy -and $script:PromptBox.Text -eq 'my draft' -and -not $script:PickMode)
+    $ui.Hex.Text = '#FF8800'
+    Check 'hex code colours only that part' ((Get-PartColor 'RephraseBtn' 'Background').ToString() -eq '#FFFF8800' -and (Get-PartColor 'NewModelBtn' 'Background').ToString() -eq '#FF171D28')
+    Check 'hex code fills in RGB' ("$($ui.Red.Text) $($ui.Green.Text) $($ui.Blue.Text)" -eq '255 136 0')
+    $ui.Text.IsChecked = $true
+    $ui.Red.Text = '10'; $ui.Green.Text = '20'; $ui.Blue.Text = '30'
+    Check 'RGB values colour the text' ((Get-PartColor 'RephraseBtn' 'Text').ToString() -eq '#FF0A141E')
+    $ui.Red.Text = '999'
+    Check 'wrong values change nothing' ((Get-PartColor 'RephraseBtn' 'Text').ToString() -eq '#FF0A141E')
+    Check 'codes are understood' ((ConvertTo-Color 'rgb(1, 2, 3)').ToString() -eq '#FF010203' -and (ConvertTo-Color 'f80').ToString() -eq '#FFFF8800' -and $null -eq (ConvertTo-Color 'red-ish'))
+
+    Select-Part 'EnhanceBtn' 'Background'
+    $spot = $ui.Wheel.PointToScreen((New-Object System.Windows.Point(170, 90)))
+    $mouse::SetCursorPos($spot.X, $spot.Y) | Out-Null; Wait-Ui 100
+    $mouse::mouse_event(2, 0, 0, 0, [IntPtr]::Zero); Wait-Ui 100; $mouse::mouse_event(4, 0, 0, 0, [IntPtr]::Zero); Wait-Ui 200
+    $color = Get-PartColor 'EnhanceBtn' 'Background'
+    Check 'clicking the right side of the wheel gives red' ($color.R -gt 240 -and $color.G -lt 60 -and $color.B -lt 60)
+    $ui.Bright.Value = 50; Wait-Ui 50
+    Check 'brightness darkens the colour' ([math]::Abs((Get-PartColor 'EnhanceBtn' 'Background').R - 128) -le 2)
+    Save-Screenshot 'custom-colours'
+    $main = $script:Window; $script:Window = $ui.Window; Save-Screenshot 'theme-window'; $script:Window = $main
+    $saved = Load-Config
+    Check 'custom colours are saved' ($saved.customColorsOn -and $saved.customColors['RephraseBtn.Background'] -eq '#FF8800')
+    $ui.ResetAll.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent)))
+    Check 'reset brings the theme back' ((Get-PartColor 'RephraseBtn' 'Background').ToString() -eq '#FF171D28')
+    $ui.Window.Close(); Wait-Ui 100
+    $script:Window.Left = $area.Right - 520
+
+    # Moving the side tab
     Hide-ToSide; Wait-Ui 700
     $top = $script:Window.Top
     Move-Mouse 80

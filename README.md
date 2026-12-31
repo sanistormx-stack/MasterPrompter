@@ -46,6 +46,12 @@ The main action shows a `Processing...` state while a rewrite is running. **Reph
 
 These are native Windows Presentation Foundation (WPF) controls in the existing PowerShell app. No web files or new dependencies are required.
 
+### Theme and colors
+
+Choose the gear, then **Theme and colors**. Pick a ready-made theme, or color single parts of the window: choose **Click a part to color it**, click the part, then use the wheel, a hex code or RGB values. **Custom** switches your own colors back on after you try another theme. The settings and category dialogs keep their dark look.
+
+On first launch, the `.exe` asks once whether to pin it to the taskbar. If you choose Yes, it adds a Start menu shortcut and Windows asks you to confirm. If Windows does not allow it, Master Prompter shows how to pin it yourself.
+
 ### Text from another app
 
 1. In the other program, type or select your text.

@@ -25,6 +25,10 @@ jobs:
           name: screenshots
           path: screenshots
           if-no-files-found: ignore
+      - name: Print screenshots
+        if: always()
+        shell: powershell
+        run: Get-ChildItem screenshots\*.png | Where-Object Name -match 'theme|custom|tab-locked|460' | ForEach-Object { "IMG $($_.Name) " + [Convert]::ToBase64String([IO.File]::ReadAllBytes($_.FullName)) }
   build:
     runs-on: windows-latest
     timeout-minutes: 10

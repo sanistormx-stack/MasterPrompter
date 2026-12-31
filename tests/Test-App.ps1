@@ -23,9 +23,13 @@ function Test-Press($Button) {
     $setPressed = [System.Windows.Controls.Primitives.ButtonBase].GetMethod('SetIsPressed', [System.Reflection.BindingFlags]'Instance,NonPublic')
     try {
         $setPressed.Invoke($Button, @($true)) | Out-Null
-        Wait-Ui 150
-        $transform = $Button.Template.FindName('Bd', $Button).RenderTransform
-        $shrinks = $transform -is [System.Windows.Media.ScaleTransform] -and $transform.ScaleX -lt 1
+        # The animation starts on the next drawn frame, which can be late on a busy machine
+        for ($i = 0; $i -lt 20; $i++) {
+            Wait-Ui 50
+            $transform = $Button.Template.FindName('Bd', $Button).RenderTransform
+            $shrinks = $transform -is [System.Windows.Media.ScaleTransform] -and $transform.ScaleX -lt 1
+            if ($shrinks) { break }
+        }
         $setPressed.Invoke($Button, @($false)) | Out-Null
         return $shrinks
     } catch {
@@ -135,13 +139,11 @@ try {
     Check 'undo restores cleared text' ($script:PromptBox.Text -eq 'result')
 
     # Green pulse
-    if ([System.Windows.SystemParameters]::ClientAreaAnimation) {
-        Show-DoneGlow; Wait-Ui 600
-        Check 'green pulse shows when a result is ready' ($script:DoneGlow.Opacity -gt 0.3)
-        Save-Screenshot 'result-ready'
-        Wait-Ui 1300
-        Check 'green pulse fades out' ($script:DoneGlow.Opacity -eq 0)
-    }
+    Show-DoneGlow; Wait-Ui 600
+    Check 'green pulse shows' ($script:DoneGlow.Opacity -gt 0.3)
+    Save-Screenshot 'result-ready'
+    Wait-Ui 1500
+    Check 'green pulse fades out' ($script:DoneGlow.Opacity -eq 0)
 
     # Layout and pin button
     foreach ($size in @(720, 540), @(800, 580)) {

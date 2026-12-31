@@ -2080,8 +2080,6 @@ function Start-SmoothPromptScroll {
 }
 
 function Show-DoneGlow {
-    # Respects the Windows setting that turns animations off
-    if (-not [System.Windows.SystemParameters]::ClientAreaAnimation) { return }
     $pulse = New-Object System.Windows.Media.Animation.DoubleAnimation(0, 1, [TimeSpan]::FromMilliseconds(700))
     $pulse.AutoReverse = $true
     $pulse.FillBehavior = 'Stop'
@@ -3703,7 +3701,8 @@ $script:PollTimer.Add_Tick({
                 default { 'Enhanced — nothing sent (↩ to undo)' }
             }
             Set-Status -Text $doneText -Tone 'ok' -ResetAfterMs 2800
-            Show-DoneGlow
+            # Respects the Windows setting that turns animations off
+            if ([System.Windows.SystemParameters]::ClientAreaAnimation) { Show-DoneGlow }
         }
     }
 })

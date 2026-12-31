@@ -63,13 +63,18 @@ function Use-SourceApp([string]$Kind, [scriptblock]$Test) {
         Wait-Ui 700
         & $Test
     } finally {
-        & taskkill /PID $child.Id /T /F 2>&1 | Out-Null
+        cmd /c "taskkill /PID $($child.Id) /T /F >nul 2>&1"
         Wait-Ui 500
     }
 }
 function Get-PickedUpText([string]$Mode = 'external-rephrase') {
+    $script:ExternalChoice = $null
     Start-ExternalAction -Mode $Mode -Button $script:ExternalRephraseBtn; Wait-Job
-    if ($script:PromptBox.Text -ne 'result') { Write-Host "  status: $($script:StatusHint.Text)"; return '' }
+    if ($script:PromptBox.Text -ne 'result') { 
+        Write-Host "  status: $($script:StatusHint.Text)"
+        if ($script:ExternalChoice) { $script:ExternalChoice.Boxes | ForEach-Object { Write-Host "  offered: $($_.Text) | $($_.Element.Current.ClassName) | $($_.Element.Current.Name)" } }
+        return ''
+    }
     return [string]$script:Received.Text
 }
 # The test windows show their current text in the title

@@ -147,6 +147,7 @@ try {
     Check 'green pulse fades out' ($script:DoneGlow.Opacity -eq 0)
 
     # Assist and hide to side
+    Write-Host "  Windows animations on: $([System.Windows.SystemParameters]::ClientAreaAnimation)"
     $before = $script:Window.Height
     Switch-Assist; Wait-Ui 400
     Check 'window grows for the Assist panel' ($script:Window.Height -gt $before -and $script:AssistPanel.IsVisible)

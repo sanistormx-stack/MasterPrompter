@@ -5,8 +5,9 @@ Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 $temp = Join-Path $env:TEMP "mp-exe-$([guid]::NewGuid().ToString('N'))"
 New-Item -ItemType Directory $temp | Out-Null
 Copy-Item (Join-Path $PSScriptRoot '..\MasterPrompter.exe'), (Join-Path $PSScriptRoot '..\categories.json') $temp
-@{ version = 3; models = @(@{ id = 'test'; provider = 'ollama'; name = 'test'; model = 'test'; baseUrl = 'http://localhost'; apiKey = '' }); activeModelId = 'test' } |
-    ConvertTo-Json -Depth 5 | Set-Content (Join-Path $temp 'config.json') -Encoding ASCII
+# A saved local model keeps the first-launch model dialog from opening
+'{"version":3,"activeModelId":"m","models":[{"id":"m","provider":"ollama","modelName":"test"}]}' |
+    Set-Content (Join-Path $temp 'config.json') -Encoding ASCII
 
 function Find-Dialog($App) {
     $ofApp = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ProcessIdProperty, $App.Id)

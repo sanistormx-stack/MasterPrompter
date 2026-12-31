@@ -20,7 +20,3 @@ jobs:
           name: screenshots
           path: screenshots
           if-no-files-found: ignore
-      - name: Print screenshots
-        if: always()
-        shell: powershell
-        run: Get-ChildItem screenshots\*.png | ForEach-Object { "IMG $($_.Name) " + [Convert]::ToBase64String([IO.File]::ReadAllBytes($_.FullName)) }

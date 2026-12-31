@@ -117,6 +117,7 @@ $server.AddScript({
     $listener.Start()
     while ($true) {
         $context = $listener.GetContext()
+        if ($context.Request.Url.AbsolutePath -eq '/stop') { $context.Response.Close(); $listener.Stop(); return }
         $body = (New-Object System.IO.StreamReader($context.Request.InputStream)).ReadToEnd()
         $reason = if ($body -match '"cut-model"') { 'length' } else { 'stop' }
         $context.Response.StatusCode = 200
@@ -438,6 +439,8 @@ try {
     if (Test-Path $script:ErrorLogPath) { Get-Content $script:ErrorLogPath }
 } finally {
     $script:Window.Close()
+    # The stand-in would keep this process open
+    try { Invoke-WebRequest "http://localhost:$port/stop" -UseBasicParsing -TimeoutSec 5 | Out-Null } catch { }
     Remove-Item $temp -Recurse -Force
 }
 if ($failures) { Write-Host "$failures check(s) failed"; exit 1 }

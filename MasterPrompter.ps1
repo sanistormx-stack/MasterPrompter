@@ -2362,7 +2362,7 @@ $($script:SharedDarkStyles)
             <ComboBox x:Name="ProviderCombo" Style="{StaticResource DarkCombo}"/>
             <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
                 <TextBlock x:Name="ProviderHint" Text="Get an API key:" Foreground="#8E939E" FontSize="11.5" VerticalAlignment="Center"/>
-                <Button x:Name="GetKeyBtn" Content="Open key page ↗" Style="{StaticResource GhostBtn}" Padding="8,3" FontSize="11" Margin="8,0,0,0"/>
+                <Button x:Name="GetKeyBtn" Content="Open page ↗" Style="{StaticResource GhostBtn}" Padding="8,3" FontSize="11" Margin="8,0,0,0"/>
             </StackPanel>
 
             <StackPanel x:Name="ApiKeyPanel">
@@ -2517,7 +2517,7 @@ $($script:SharedDarkStyles)
             foreach ($mn in $models) { $ui.ModelNameCombo.Items.Add($mn) | Out-Null }
             if ($prev -and ($models -contains $prev)) { $ui.ModelNameCombo.Text = $prev } else { $ui.ModelNameCombo.Text = $models[0] }
             $ui.StatusText.Foreground = $bc.ConvertFromString('#4ADE80')
-            $ui.StatusText.Text = "Loaded $($models.Count) live models."
+            $ui.StatusText.Text = "Models found: $($models.Count)"
         } catch {
             $ui.StatusText.Foreground = $bc.ConvertFromString('#F87171')
             $ui.StatusText.Text = "Fetch failed: $($_.Exception.Message)"

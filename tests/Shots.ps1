@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 $out = Join-Path $PWD 'screenshots'; New-Item -ItemType Directory $out -Force | Out-Null
 function Wait-Ui([int]$Ms) {
     $frame = New-Object System.Windows.Threading.DispatcherFrame
@@ -47,9 +47,9 @@ try {
     }
     Open-SettingsMenu; Wait-Ui 500
     Shot (Root $script:SettingsMenu) '05-settings-menu'
-    $themes = @($script:SettingsMenu.Items | Where-Object { $_ -is [System.Windows.Controls.MenuItem] -and $_.Header -eq 'Theme' })[0]
-    $themes.IsSubmenuOpen = $true; Wait-Ui 600
-    Shot (Root $themes.Items[0]) '06-theme-menu'
+    $sub = @($script:SettingsMenu.Items | Where-Object { $_ -is [System.Windows.Controls.MenuItem] -and $_.Header -eq 'Theme' })[0]
+    $sub.IsSubmenuOpen = $true; Wait-Ui 600
+    Shot (Root $sub.Items[0]) '06-theme-menu'
     $script:SettingsMenu.IsOpen = $false; Wait-Ui 200
     Open-ThemeWindow; Wait-Ui 500
     Shot $script:ThemeUI.Window.Content '07-themes'

@@ -11,6 +11,7 @@ if ($Kind -eq 'copy') {
     $box = New-Object System.Windows.Forms.TextBox
     $box.Text = 'first second'
     $box.UseSystemPasswordChar = $Kind -eq 'password'
+    if ($Kind -ne 'password') { $box.Add_TextChanged({ $form.Text = "Source ${Kind}: $($box.Text)" }) }
     $form.Controls.Add($box)
     $form.Add_Shown({
         $box.Focus()

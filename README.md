@@ -40,16 +40,21 @@ The build script installs the `ps2exe` PowerShell module for the current user if
 
 The WPF desktop interface now has a more compact navy and indigo layout, rounded controls, and animated hover and press feedback. The decorative “Prompt Studio” label is removed. The prompt editor uses eased scrolling, and the Assist panel fades and scales as it opens or closes.
 
-The main action shows a `Processing...` state while a rewrite is running. **Rephrase** gives a separate action that asks the connected model to preserve the draft's meaning and wording while improving clarity; when the goal is ambiguous, the prompt tells the model to ask one short clarification question. The text editor retains its caret and selection after a result is inserted. **Rephrase from Other App** does the same for text in another program (see below). **Clear draft** clears the text straight away, and Undo restores it. Redo reapplies an undone change.
+The main action shows a `Processing...` state while a rewrite is running. **Rephrase** gives a separate action that asks the connected model to preserve the draft's meaning and wording while improving clarity; when the goal is ambiguous, the prompt tells the model to ask one short clarification question. The text editor retains its caret and selection after a result is inserted. The **From other app** buttons work on text in another program (see below). A short green pulse around the text shows that a result is ready. **Clear draft** clears the text straight away, and Undo restores it. Redo reapplies an undone change.
 
 These are native Windows Presentation Foundation (WPF) controls in the existing PowerShell app. No web files or new dependencies are required.
 
-### Rephrase from Other App
+### Text from another app
 
-1. In the other program, select the text, or just click into the text field to use all of it.
-2. In Master Prompter, choose **Rephrase from Other App**. Hover over the button first to see which program it will use.
+1. In the other program, type or select your text.
+2. In Master Prompter, in the **From other app** row, choose **Rephrase** for a light rewording or **Master Prompt** for the full rewrite with your chosen category. Hover over a button first to see which program it will use.
+3. Choose **Copy Back to App** to replace the original text with the result. Nothing is sent in the other program; you still press Send there.
 
-Master Prompter picks the program you used last, reads the text and sends it to your connected model. The other program's text is not changed. If a program does not let its text be read directly, Master Prompter copies the selection and then restores your clipboard. It skips password fields, looks at other programs only when you hover over or press this button, and never copies from terminals. If it finds no text, it tells you and sends nothing. Programs running as administrator cannot be read.
+Master Prompter uses the program you used last. Selected text comes first. Otherwise it uses the text box that has text in it, and asks you which one if there are several. The text goes to your connected model.
+
+**Copy Back to App** only replaces the text it took. If that text has changed since, it leaves it alone and tells you. Formatting such as bold text is not kept.
+
+If a program does not let its text be read directly, Master Prompter copies the selection. Copying and Copy Back both use the clipboard for a moment and then restore it. Master Prompter skips password fields, looks at other programs only when you use these buttons, and never copies from terminals. Programs running as administrator cannot be read.
 
 ### Manual interaction check
 
@@ -59,7 +64,7 @@ Run the app and check the following:
 2. Move the pointer over the footer buttons and press one to see the hover and pressed states.
 3. Choose **Clear draft**, then check that Undo restores the text and Redo clears it again.
 4. Choose **Rephrase** with a connected provider and verify the busy indicator, updated text, and Undo. For an ambiguous draft, the model may return a clarification question in the editor.
-5. Select text in another program, choose **Rephrase from Other App**, and check that one Undo brings back your previous draft.
+5. Type text in another program, choose **Master Prompt** in the **From other app** row, then **Copy Back to App**. Check that the text is replaced, and that one Undo brings back your previous draft.
 6. Choose **Master Prompter** to check the same busy feedback on the normal enhance flow.
 
 The generated preview executable is named `MasterPrompter-preview.exe` so it can be opened beside the existing release executable. The GitHub release remains unchanged until a new version is published.

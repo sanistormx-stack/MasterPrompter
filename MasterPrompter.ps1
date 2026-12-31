@@ -169,6 +169,8 @@ $script:EnhanceCaretIndex = 0
 $script:EnhanceSelectionStart = 0
 $script:EnhanceSelectionLength = 0
 $script:ExternalSourceApp = ''
+$script:ExternalTarget = $null
+$script:ExternalChoice = $null
 
 # Active modal UI registries (kept on $script: so PS 5.1 event handlers never lose scope)
 $script:ModelModalUI = $null
@@ -435,7 +437,7 @@ function Get-DefaultConfig {
             left   = $null
             top    = $null
             width  = 760
-            height = 500
+            height = 560
         }
         models           = @()
     }
@@ -1167,9 +1169,9 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Master Prompter"
         Width="800"
-        Height="540"
+        Height="580"
         MinWidth="720"
-        MinHeight="500"
+        MinHeight="540"
         WindowStyle="None"
         AllowsTransparency="True"
         Background="Transparent"
@@ -1313,6 +1315,34 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
                             <Trigger Property="IsEnabled" Value="False">
                                 <Setter Property="Opacity" Value="0.35"/>
                             </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="CopyBtnStyle" TargetType="Button">
+            <Setter Property="Background" Value="#263A6B"/>
+            <Setter Property="Foreground" Value="#FFFFFF"/>
+            <Setter Property="BorderBrush" Value="#8798FF"/>
+            <Setter Property="BorderThickness" Value="1.5"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FontSize" Value="13"/>
+            <Setter Property="FontWeight" Value="Bold"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="8" Padding="{TemplateBinding Padding}"
+                                RenderTransformOrigin="0.5,0.5">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="#35509A"/></Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="RenderTransform"><Setter.Value><ScaleTransform ScaleX="0.965" ScaleY="0.965"/></Setter.Value></Setter>
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="#FFFFFF"/></Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
                 </Setter.Value>
@@ -1598,6 +1628,10 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
                     </Grid>
                 </Border>
 
+                <!-- Green pulse when a result is ready; an overlay, so nothing moves -->
+                <Border x:Name="DoneGlow" Grid.Row="1" Margin="18,0,18,14" BorderBrush="#59D6A0" BorderThickness="2" CornerRadius="15"
+                        Opacity="0" IsHitTestVisible="False"/>
+
                 <!-- Intent & Suggestion Panel -->
                 <Border x:Name="AssistPanel" Grid.Row="2" Margin="18,0,18,12" Background="#121822" BorderBrush="#253044" BorderThickness="1" CornerRadius="13" Padding="12,8,10,9">
                     <Grid>
@@ -1648,18 +1682,17 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
                             <Button x:Name="RedoBtn" Style="{StaticResource PillBtn}" Width="38" Height="36" IsEnabled="False" Margin="0,0,7,0" Padding="0" ToolTip="Redo the last undone draft change">
                                 <TextBlock Text="↪" FontSize="13"/>
                             </Button>
-                            <Button x:Name="CopyBtn" Style="{StaticResource PillBtn}" Height="36" Padding="13,0" ToolTip="Copy prompt to clipboard">
+                            <Button x:Name="CopyBtn" Style="{StaticResource CopyBtnStyle}" Height="36" MinWidth="104" Padding="13,0" ToolTip="Copy prompt to clipboard">
                                 <TextBlock x:Name="CopyLabel" Text="Copy"/>
                             </Button>
                         </StackPanel>
                     </Grid>
 
-                    <!-- Rewrite actions share the full width -->
+                    <!-- Rewrite the draft above -->
                     <Grid>
                         <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
                             <ColumnDefinition Width="2*"/>
-                            <ColumnDefinition Width="3*"/>
-                            <ColumnDefinition Width="3*"/>
                         </Grid.ColumnDefinitions>
                         <Button x:Name="RephraseBtn" Style="{StaticResource PillBtn}" Grid.Column="0" Height="38" Margin="0,0,7,0" Padding="12,0"
                                 AutomationProperties.Name="Rephrase current prompt" ToolTip="Rephrase the current text while preserving its meaning">
@@ -1668,20 +1701,36 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
                                 <TextBlock Text="Rephrase"/>
                             </StackPanel>
                         </Button>
-                        <Button x:Name="ExternalRephraseBtn" Style="{StaticResource PillBtn}" Grid.Column="1" Height="38" Margin="0,0,7,0" Padding="10,0"
-                                AutomationProperties.Name="Rephrase from Other App" ToolTip="Rephrases the text in the app you used last. No copying needed.">
-                            <StackPanel Orientation="Horizontal">
-                                <TextBlock Text="▣" Foreground="#91D9C0" FontSize="12" Margin="0,0,5,0"/>
-                                <TextBlock Text="Rephrase from Other App"/>
-                            </StackPanel>
-                        </Button>
-                        <Button x:Name="EnhanceBtn" Grid.Column="2" Style="{StaticResource SendBtn}" ToolTip="Analyze intent &amp; rewrite inside this box — nothing gets sent (Ctrl+Enter)">
+                        <Button x:Name="EnhanceBtn" Grid.Column="1" Style="{StaticResource SendBtn}" ToolTip="Analyze intent &amp; rewrite inside this box — nothing gets sent (Ctrl+Enter)">
                             <StackPanel Orientation="Horizontal">
                                 <TextBlock x:Name="EnhanceLabel" Text="Master Prompter"/>
                                 <TextBlock x:Name="EnhanceArrow" Text=" ↵" Opacity="0.65" FontWeight="Normal"/>
                                 <ProgressBar x:Name="ProcessingProgress" Width="28" Height="4" Margin="8,0,0,0" IsIndeterminate="True"
                                              Visibility="Collapsed" Foreground="#E5E9FF" Background="#4C5B9B"/>
                             </StackPanel>
+                        </Button>
+                    </Grid>
+
+                    <!-- Rewrite text from the app used last -->
+                    <Grid Margin="0,8,0,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="FROM OTHER APP" Foreground="#91D9C0" FontSize="10" FontWeight="SemiBold" VerticalAlignment="Center" Margin="2,0,12,0"/>
+                        <Button x:Name="ExternalRephraseBtn" Style="{StaticResource PillBtn}" Grid.Column="1" Height="36" Margin="0,0,7,0"
+                                AutomationProperties.Name="Rephrase text from other app" ToolTip="Rephrases the text in the app you used last. No copying needed.">
+                            <TextBlock Text="Rephrase"/>
+                        </Button>
+                        <Button x:Name="ExternalEnhanceBtn" Style="{StaticResource PillBtn}" Grid.Column="2" Height="36" Margin="0,0,7,0"
+                                AutomationProperties.Name="Master Prompt text from other app" ToolTip="Runs Master Prompter on the text in the app you used last. No copying needed.">
+                            <TextBlock Text="Master Prompt"/>
+                        </Button>
+                        <Button x:Name="PutBackBtn" Style="{StaticResource PillBtn}" Grid.Column="3" Height="36" IsEnabled="False"
+                                ToolTipService.ShowOnDisabled="True" ToolTip="First use Rephrase or Master Prompt on text from another app.">
+                            <TextBlock Text="Copy Back to App"/>
                         </Button>
                     </Grid>
                 </StackPanel>
@@ -1747,6 +1796,9 @@ $script:CopyBtn = $script:Window.FindName('CopyBtn')
 $script:ClearBtn = $script:Window.FindName('ClearBtn')
 $script:RephraseBtn = $script:Window.FindName('RephraseBtn')
 $script:ExternalRephraseBtn = $script:Window.FindName('ExternalRephraseBtn')
+$script:ExternalEnhanceBtn = $script:Window.FindName('ExternalEnhanceBtn')
+$script:PutBackBtn = $script:Window.FindName('PutBackBtn')
+$script:DoneGlow = $script:Window.FindName('DoneGlow')
 $script:CopyLabel = $script:Window.FindName('CopyLabel')
 $script:EnhanceBtn = $script:Window.FindName('EnhanceBtn')
 $script:EnhanceLabel = $script:Window.FindName('EnhanceLabel')
@@ -1960,6 +2012,8 @@ function Sync-ActionButtonUI {
         $script:EnhanceBtn.IsEnabled = $false
         $script:RephraseBtn.IsEnabled = $false
         $script:ExternalRephraseBtn.IsEnabled = $false
+        $script:ExternalEnhanceBtn.IsEnabled = $false
+        $script:PutBackBtn.IsEnabled = $false
         $script:ClearBtn.IsEnabled = $false
         $script:UndoBtn.IsEnabled = $false
         $script:RedoBtn.IsEnabled = $false
@@ -1968,6 +2022,9 @@ function Sync-ActionButtonUI {
     $script:EnhanceBtn.IsEnabled = $true
     $script:RephraseBtn.IsEnabled = $true
     $script:ExternalRephraseBtn.IsEnabled = $true
+    $script:ExternalEnhanceBtn.IsEnabled = $true
+    $script:PutBackBtn.IsEnabled = ($null -ne $script:ExternalTarget)
+    if ($script:ExternalTarget) { $script:PutBackBtn.ToolTip = "Replaces the original text in $($script:ExternalTarget.Name) with the text above." }
     $script:ClearBtn.IsEnabled = $true
     $script:UndoBtn.IsEnabled = ($script:UndoStack.Count -gt 0)
     $script:RedoBtn.IsEnabled = ($script:RedoStack.Count -gt 0)
@@ -2020,6 +2077,15 @@ function Start-SmoothPromptScroll {
         })
     }
     if (-not $script:PromptScrollTimer.IsEnabled) { $script:PromptScrollTimer.Start() }
+}
+
+function Show-DoneGlow {
+    # Respects the Windows setting that turns animations off
+    if (-not [System.Windows.SystemParameters]::ClientAreaAnimation) { return }
+    $pulse = New-Object System.Windows.Media.Animation.DoubleAnimation(0, 1, [TimeSpan]::FromMilliseconds(700))
+    $pulse.AutoReverse = $true
+    $pulse.FillBehavior = 'Stop'
+    $script:DoneGlow.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $pulse)
 }
 
 function Save-DraftText {
@@ -2916,7 +2982,7 @@ function Dispose-CurrentJob {
 }
 
 function Start-Enhance {
-    param([ValidateSet('enhance', 'rephrase', 'external-rephrase')][string]$Mode = 'enhance')
+    param([ValidateSet('enhance', 'rephrase', 'external-enhance', 'external-rephrase')][string]$Mode = 'enhance')
     if ($script:IsBusy) { return }
 
     $active = Get-ActiveModel
@@ -2948,7 +3014,7 @@ function Start-Enhance {
     $script:EnhanceCaretIndex = $script:PromptBox.CaretIndex
     $script:EnhanceSelectionStart = $script:PromptBox.SelectionStart
     $script:EnhanceSelectionLength = $script:PromptBox.SelectionLength
-    if ($Mode -eq 'rephrase' -or $Mode -eq 'external-rephrase') {
+    if ($Mode -like '*rephrase') {
         $sourceApp = if ($Mode -eq 'external-rephrase') { $script:ExternalSourceApp } else { '' }
         $sysPrompt = Build-RephraseSystemPrompt -SourceApp $sourceApp
     } else {
@@ -2956,8 +3022,8 @@ function Start-Enhance {
         $sysPrompt = Build-SystemPrompt $cat
     }
 
-    # Start-ExternalRephrase already pushed the draft it replaced
-    if ($Mode -ne 'external-rephrase') { $script:UndoStack.Push($draft) }
+    # Use-ExternalText already pushed the draft it replaced
+    if ($Mode -notlike 'external-*') { $script:UndoStack.Push($draft) }
     $script:RedoStack.Clear()
     $script:UndoBtn.IsEnabled = $true
     $script:RedoBtn.IsEnabled = $false
@@ -2968,6 +3034,7 @@ function Start-Enhance {
     $operationText = switch ($Mode) {
         'rephrase' { 'Rephrasing' }
         'external-rephrase' { "Rephrasing text from $script:ExternalSourceApp" }
+        'external-enhance' { "Rewriting text from $script:ExternalSourceApp" }
         default { 'Analyzing & rewriting' }
     }
     Set-Status -Text "$operationText ($($active.displayName))..." -Tone 'working'
@@ -2985,7 +3052,7 @@ function Start-Enhance {
         AddArgument([int]$active.settings.maxOutputTokens).
         AddArgument([string]$sysPrompt).
         AddArgument([string]$draft) | Out-Null
-    if ($Mode -ne 'enhance') {
+    if ($Mode -like '*rephrase') {
         $ps.AddArgument('Rephrase the text below. Output ONLY the rephrased text, never your analysis or notes about it.') | Out-Null
     }
 
@@ -3048,67 +3115,183 @@ function Get-SourceApp {
     return [pscustomobject]@{ Hwnd = $hwnd; Name = $name }
 }
 
-# Copies through the clipboard for apps that do not expose their text, then puts the old contents back
-function Copy-SelectionFromApp {
-    $backup = New-Object System.Windows.Forms.DataObject
+function Enter-App {
+    param([IntPtr]$Hwnd)
+    [MasterPrompterNative.Win32]::SetForegroundWindow($Hwnd) | Out-Null
+    for ($i = 0; $i -lt 20 -and [MasterPrompterNative.Win32]::GetForegroundWindow() -ne $Hwnd; $i++) { Start-Sleep -Milliseconds 25 }
+    if ([MasterPrompterNative.Win32]::GetForegroundWindow() -ne $Hwnd) { return $false }
+    Start-Sleep -Milliseconds 120
+    return $true
+}
+
+# Returns $null when the clipboard holds something that cannot be put back
+function Get-ClipboardBackup {
     try {
+        $backup = New-Object System.Windows.Forms.DataObject
         $old = [System.Windows.Forms.Clipboard]::GetDataObject()
         $formats = @(if ($old) { $old.GetFormats($false) })
         foreach ($format in $formats) {
             try { $data = $old.GetData($format, $false); if ($null -ne $data) { $backup.SetData($format, $false, $data) } } catch { }
         }
-    } catch { return '' }
-    $saved = @($backup.GetFormats($false)).Count
-    if ($formats.Count -gt 0 -and $saved -eq 0) { return '' }
+        $saved = @($backup.GetFormats($false)).Count
+        if ($formats.Count -gt 0 -and $saved -eq 0) { return $null }
+        return [pscustomobject]@{ Data = $backup; IsEmpty = ($saved -eq 0) }
+    } catch { return $null }
+}
 
+function Restore-Clipboard {
+    param($Backup)
+    try {
+        if ($Backup.IsEmpty) { [System.Windows.Forms.Clipboard]::Clear() } else { [System.Windows.Forms.Clipboard]::SetDataObject($Backup.Data, $true, 5, 50) }
+    } catch { }
+}
+
+# Copies through the clipboard for apps that do not expose their text, then puts the old contents back
+function Copy-SelectionFromApp {
+    $backup = Get-ClipboardBackup
+    if (-not $backup) { return '' }
     $before = [MasterPrompterNative.Win32]::GetClipboardSequenceNumber()
     # Ctrl+Insert, because Ctrl+C would stop a running command in a terminal
     [System.Windows.Forms.SendKeys]::SendWait('^{INSERT}')
     for ($i = 0; $i -lt 20 -and [MasterPrompterNative.Win32]::GetClipboardSequenceNumber() -eq $before; $i++) { Start-Sleep -Milliseconds 25 }
     if ([MasterPrompterNative.Win32]::GetClipboardSequenceNumber() -eq $before) { return '' }
     Start-Sleep -Milliseconds 50
-    try {
-        return [System.Windows.Forms.Clipboard]::GetText()
-    } catch { return '' } finally {
+    try { return [System.Windows.Forms.Clipboard]::GetText() } catch { return '' } finally { Restore-Clipboard $backup }
+}
+
+# Apps report line breaks and embedded objects differently
+function Format-AppText {
+    param([string]$Text)
+    return ($Text -replace [string][char]0xFFFC, '' -replace "`r`n|`r|`n", "`r`n")
+}
+
+function Test-SameText {
+    param([string]$A, [string]$B)
+    return (($A -replace '\s', '') -ceq ($B -replace '\s', ''))
+}
+
+function Read-TextBox {
+    param([System.Windows.Automation.AutomationElement]$Element)
+    $limit = 20001
+    $textPattern = $null; $valuePattern = $null
+    $hasText = $Element.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$textPattern)
+    $hasValue = $Element.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$valuePattern)
+    # A read-only element, such as a web page, is not a text box
+    $editable = if ($hasValue) { -not $valuePattern.Current.IsReadOnly } else { $hasText }
+    $ranges = @(if ($hasText) { $textPattern.GetSelection() })
+    $all = if (-not $editable) { '' } elseif ($hasText) { $textPattern.DocumentRange.GetText($limit) } else { $valuePattern.Current.Value }
+    return [pscustomobject]@{
+        Editable    = $editable
+        TextPattern = if ($hasText) { $textPattern } else { $null }
+        Ranges      = $ranges
+        Selected    = Format-AppText ((@($ranges | ForEach-Object { $_.GetText($limit) })) -join "`r`n")
+        All         = Format-AppText $all
+    }
+}
+
+function Find-TextBoxes {
+    param([IntPtr]$Hwnd)
+    $ae = [System.Windows.Automation.AutomationElement]
+    $is = { param($property, $value) New-Object System.Windows.Automation.PropertyCondition($property, $value) }
+    $types = New-Object System.Windows.Automation.OrCondition(
+        (& $is $ae::ControlTypeProperty ([System.Windows.Automation.ControlType]::Edit)),
+        (& $is $ae::ControlTypeProperty ([System.Windows.Automation.ControlType]::Document)))
+    $condition = New-Object System.Windows.Automation.AndCondition(
+        $types, (& $is $ae::IsPasswordProperty $false), (& $is $ae::IsOffscreenProperty $false), (& $is $ae::IsEnabledProperty $true))
+    foreach ($element in $ae::FromHandle($Hwnd).FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition)) {
         try {
-            if ($saved -gt 0) { [System.Windows.Forms.Clipboard]::SetDataObject($backup, $true, 5, 50) } else { [System.Windows.Forms.Clipboard]::Clear() }
+            # Browser address bars, and the edit part of drop-downs such as Word's font list
+            if ($element.Current.ClassName -eq 'OmniboxViewViews' -or $element.Current.AutomationId -eq 'urlbar-input') { continue }
+            $parent = [System.Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($element)
+            if ($parent -and $parent.Current.ControlType -eq [System.Windows.Automation.ControlType]::ComboBox) { continue }
+            $box = Read-TextBox $element
+            if ($box.Editable -and -not [string]::IsNullOrWhiteSpace($box.All)) {
+                [pscustomobject]@{ Text = $box.All; Element = $element; Whole = $true; Ranges = @(); CanReplace = $true }
+            }
         } catch { }
     }
 }
 
-# Returns the selected text in the foreground app, or the whole text field when nothing is selected
+# Looks in the foreground app for selected text, then for text boxes with text in them
 function Read-ForegroundText {
-    param([string]$WindowClass)
-    $limit = 20001
-    $isTerminal = $WindowClass -match '^(ConsoleWindowClass|CASCADIA_HOSTING_WINDOW_CLASS|mintty|PuTTY|VirtualConsoleClass)$'
-    $field = ''
-    try {
-        $element = [System.Windows.Automation.AutomationElement]::FocusedElement
-        if ($element) {
-            if ($element.Current.IsPassword) { return '' }
-            $textPattern = $null; $valuePattern = $null
-            $hasText = $element.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$textPattern)
-            if ($hasText) {
-                $selected = (@($textPattern.GetSelection()) | ForEach-Object { $_.GetText($limit) }) -join "`r`n"
-                if (-not [string]::IsNullOrWhiteSpace($selected)) { return $selected }
+    param([IntPtr]$Hwnd)
+    $class = [MasterPrompterNative.Win32]::WindowClass($Hwnd)
+    $isTerminal = $class -match '^(ConsoleWindowClass|CASCADIA_HOSTING_WINDOW_CLASS|mintty|PuTTY|VirtualConsoleClass)$'
+    # Browsers and apps built on them only start describing their content once asked
+    $attempts = if ($class -match '^(Chrome_WidgetWin|Mozilla)') { 10 } else { 1 }
+    for ($i = 0; $i -lt $attempts; $i++) {
+        if ($i -gt 0) { Start-Sleep -Milliseconds 200 }
+        try {
+            $element = [System.Windows.Automation.AutomationElement]::FocusedElement
+            if ($element) {
+                if ($element.Current.IsPassword) { return }
+                $box = Read-TextBox $element
+                if (-not [string]::IsNullOrWhiteSpace($box.Selected)) {
+                    return [pscustomobject]@{ Text = $box.Selected; Element = $element; Whole = $false; Ranges = $box.Ranges; CanReplace = ($box.Editable -and -not $isTerminal) }
+                }
             }
-            if ($isTerminal) { return '' }
-            $hasValue = $element.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$valuePattern)
-            # A read-only element, such as a web page, is not a text field
-            if (-not $hasValue -or -not $valuePattern.Current.IsReadOnly) {
-                if ($hasText) { $field = $textPattern.DocumentRange.GetText($limit) }
-                elseif ($hasValue) { $field = $valuePattern.Current.Value }
-            }
-            if ($hasText -and -not [string]::IsNullOrWhiteSpace($field)) { return $field }
-        }
-    } catch { }
-    if ($isTerminal) { return '' }
+        } catch { }
+        if ($isTerminal) { return }
+        try { $boxes = @(Find-TextBoxes $Hwnd) } catch { $boxes = @() }
+        if ($boxes.Count -gt 0) { return $boxes }
+    }
     $copied = Copy-SelectionFromApp
-    if (-not [string]::IsNullOrWhiteSpace($copied)) { return $copied }
-    return $field
+    if (-not [string]::IsNullOrWhiteSpace($copied)) {
+        return [pscustomobject]@{ Text = $copied; Element = $null; Whole = $false; Ranges = @(); CanReplace = $true }
+    }
 }
 
-function Start-ExternalRephrase {
+function Use-ExternalText {
+    param($Box, $Source, [string]$Mode)
+    if ($script:IsBusy) { return }
+    if ($Box.Text.Length -gt 20000) {
+        Set-Status -Text 'Too much text: select 20,000 letters or less' -Tone 'warn' -ResetAfterMs 5000
+        return
+    }
+    $script:UndoStack.Push([string]$script:PromptBox.Text)
+    $script:RedoStack.Clear()
+    $script:PromptBox.Text = $Box.Text.TrimEnd()
+    $script:PromptBox.CaretIndex = $script:PromptBox.Text.Length
+    $script:ExternalTarget = if ($Box.CanReplace) {
+        [pscustomobject]@{ Hwnd = $Source.Hwnd; Name = $Source.Name; Element = $Box.Element; Whole = $Box.Whole; Ranges = $Box.Ranges; Text = $Box.Text }
+    } else { $null }
+    Sync-ActionButtonUI
+    $script:ExternalSourceApp = $Source.Name
+    Start-Enhance -Mode $Mode
+    $script:ExternalSourceApp = ''
+}
+
+function Show-TextBoxMenu {
+    param($Boxes, $Source, [string]$Mode, $Button)
+    $menu = New-Object System.Windows.Controls.ContextMenu
+    $title = New-Object System.Windows.Controls.MenuItem
+    $title.Header = "Which text in $($Source.Name)?"
+    $title.IsEnabled = $false
+    $menu.Items.Add($title) | Out-Null
+    $script:ExternalChoice = [pscustomobject]@{ Boxes = $Boxes; Source = $Source; Mode = $Mode; Menu = $menu }
+    for ($i = 0; $i -lt $Boxes.Count; $i++) {
+        $preview = ($Boxes[$i].Text -replace '\s+', ' ').Trim()
+        if ($preview.Length -gt 70) { $preview = $preview.Substring(0, 69) + '…' }
+        $label = New-Object System.Windows.Controls.TextBlock
+        $label.Text = $preview
+        $item = New-Object System.Windows.Controls.MenuItem
+        $item.Header = $label
+        $item.Tag = $i
+        [System.Windows.Automation.AutomationProperties]::SetName($item, $preview)
+        $item.Add_Click({
+            param($s, $e)
+            $choice = $script:ExternalChoice
+            Use-ExternalText -Box $choice.Boxes[[int]$s.Tag] -Source $choice.Source -Mode $choice.Mode
+        })
+        $menu.Items.Add($item) | Out-Null
+    }
+    $menu.PlacementTarget = $Button
+    $menu.Placement = 'Top'
+    $menu.IsOpen = $true
+}
+
+function Start-ExternalAction {
+    param([string]$Mode, $Button)
     if ($script:IsBusy) { return }
     if (-not (Get-ActiveModel)) { Open-ModelModal -IsFirstLaunch | Out-Null; return }
 
@@ -3118,36 +3301,94 @@ function Start-ExternalRephrase {
         return
     }
 
-    $text = ''
+    $boxes = @()
     try {
-        [MasterPrompterNative.Win32]::SetForegroundWindow($source.Hwnd) | Out-Null
-        for ($i = 0; $i -lt 20 -and [MasterPrompterNative.Win32]::GetForegroundWindow() -ne $source.Hwnd; $i++) { Start-Sleep -Milliseconds 25 }
-        if ([MasterPrompterNative.Win32]::GetForegroundWindow() -eq $source.Hwnd) {
-            Start-Sleep -Milliseconds 120
-            $text = [string](Read-ForegroundText -WindowClass ([MasterPrompterNative.Win32]::WindowClass($source.Hwnd)))
-        }
+        if (Enter-App $source.Hwnd) { $boxes = @(Read-ForegroundText $source.Hwnd) }
     } finally {
         $script:Window.Activate() | Out-Null
     }
 
-    if ([string]::IsNullOrWhiteSpace($text)) {
+    if ($boxes.Count -eq 0) {
         Set-Status -Text "Select some text first in $($source.Name)" -Tone 'warn' -ResetAfterMs 5000
-        return
+    } elseif ($boxes.Count -eq 1) {
+        Use-ExternalText -Box $boxes[0] -Source $source -Mode $Mode
+    } else {
+        Show-TextBoxMenu -Boxes $boxes -Source $source -Mode $Mode -Button $Button
     }
-    if ($text.Length -gt 20000) {
-        Set-Status -Text 'Too much text: select 20,000 letters or less' -Tone 'warn' -ResetAfterMs 5000
+}
+
+# Selects the original text again. Returns $false when it is no longer there, so nothing else gets overwritten.
+function Select-ExternalTarget {
+    param($Target)
+    if (-not $Target.Element) { return (Test-SameText (Copy-SelectionFromApp) $Target.Text) }
+    $Target.Element.SetFocus()
+    Start-Sleep -Milliseconds 100
+    if (-not $Target.Element.Current.HasKeyboardFocus) { return $false }
+    $box = Read-TextBox $Target.Element
+
+    if (-not $Target.Whole) {
+        if (Test-SameText $box.Selected $Target.Text) { return $true }
+        try { $Target.Ranges[0].Select() } catch { return $false }
+        Start-Sleep -Milliseconds 100
+        return (Test-SameText (Read-TextBox $Target.Element).Selected $Target.Text)
+    }
+
+    # An empty box, for example after sending a chat message, has nothing to lose
+    if ([string]::IsNullOrWhiteSpace($box.All)) { return $true }
+    if (-not (Test-SameText $box.All $Target.Text)) { return $false }
+    [System.Windows.Forms.SendKeys]::SendWait('^a')
+    Start-Sleep -Milliseconds 100
+    if (-not $box.TextPattern) { return $true }
+    if (Test-SameText (Read-TextBox $Target.Element).Selected $Target.Text) { return $true }
+    # Some boxes ignore Ctrl+A
+    try { $box.TextPattern.DocumentRange.Select() } catch { return $false }
+    Start-Sleep -Milliseconds 100
+    return (Test-SameText (Read-TextBox $Target.Element).Selected $Target.Text)
+}
+
+function Send-TextToApp {
+    $target = $script:ExternalTarget
+    if ($script:IsBusy -or -not $target) { return }
+    $text = [string]$script:PromptBox.Text
+    if ([string]::IsNullOrWhiteSpace($text)) { Set-Status -Text 'Nothing to copy back' -Tone 'warn' -ResetAfterMs 1800; return }
+
+    $pasted = $false
+    $problem = "Could not reach $($target.Name). Use Copy instead."
+    try {
+        if (Enter-App $target.Hwnd) {
+            if (-not (Select-ExternalTarget $target)) {
+                $problem = 'The original text changed. Use Copy instead.'
+            } else {
+                $backup = Get-ClipboardBackup
+                if ($backup) {
+                    try {
+                        [System.Windows.Forms.Clipboard]::SetText($text)
+                        [System.Windows.Forms.SendKeys]::SendWait('^v')
+                        $pasted = $true
+                        # The app reads the clipboard in its own time
+                        Start-Sleep -Milliseconds 500
+                    } finally { Restore-Clipboard $backup }
+                }
+            }
+        }
+    } catch { }
+    if (-not $pasted) {
+        $script:Window.Activate() | Out-Null
+        Set-Status -Text $problem -Tone 'warn' -ResetAfterMs 5000
         return
     }
 
-    $script:UndoStack.Push([string]$script:PromptBox.Text)
-    $script:RedoStack.Clear()
-    $script:UndoBtn.IsEnabled = $true
-    $script:RedoBtn.IsEnabled = $false
-    $script:PromptBox.Text = $text.TrimEnd()
-    $script:PromptBox.CaretIndex = $script:PromptBox.Text.Length
-    $script:ExternalSourceApp = $source.Name
-    Start-Enhance -Mode 'external-rephrase'
-    $script:ExternalSourceApp = ''
+    $arrived = $true
+    if ($target.Element) {
+        try {
+            $box = Read-TextBox $target.Element
+            $arrived = ($box.All -replace '\s', '').Contains(($text -replace '\s', ''))
+            # Lets a later, improved version replace this one
+            if ($target.Whole) { $target.Text = $box.All }
+        } catch { $arrived = $false }
+    }
+    if ($arrived) { Set-Status -Text "Placed in $($target.Name)" -Tone 'ok' -ResetAfterMs 2800 }
+    else { Set-Status -Text "Pasted. Please check $($target.Name)" -Tone 'warn' -ResetAfterMs 5000 }
 }
 
 function Copy-PromptBox {
@@ -3386,13 +3627,17 @@ $script:NewModelBtn.Add_Click({ Open-ModelModal | Out-Null })
 $script:ManageModelsBtn.Add_Click({ Open-ManageModelsModal })
 $script:EnhanceBtn.Add_Click({ Start-Enhance })
 $script:RephraseBtn.Add_Click({ Start-Enhance -Mode 'rephrase' })
-$script:ExternalRephraseBtn.Add_Click({ Start-ExternalRephrase })
-$script:ExternalRephraseBtn.Add_ToolTipOpening({
-    $source = Get-SourceApp
-    $script:ExternalRephraseBtn.ToolTip = if ($source) {
-        "Rephrases your selected text, or the whole text field, from $($source.Name). No copying needed."
-    } else { 'Open another app with some text first.' }
-})
+$script:ExternalRephraseBtn.Add_Click({ Start-ExternalAction -Mode 'external-rephrase' -Button $script:ExternalRephraseBtn })
+$script:ExternalEnhanceBtn.Add_Click({ Start-ExternalAction -Mode 'external-enhance' -Button $script:ExternalEnhanceBtn })
+$script:PutBackBtn.Add_Click({ Send-TextToApp })
+foreach ($button in $script:ExternalRephraseBtn, $script:ExternalEnhanceBtn) {
+    $button.Add_ToolTipOpening({
+        param($s, $e)
+        $source = Get-SourceApp
+        $action = if ($s -eq $script:ExternalEnhanceBtn) { 'Runs Master Prompter on' } else { 'Rephrases' }
+        $s.ToolTip = if ($source) { "$action the text in $($source.Name). No copying needed." } else { 'Open another app with some text first.' }
+    })
+}
 $script:ClearBtn.Add_Click({ Clear-AllPromptText })
 $script:UndoBtn.Add_Click({ Undo-LastEnhance })
 $script:RedoBtn.Add_Click({ Redo-LastChange })
@@ -3452,10 +3697,11 @@ $script:PollTimer.Add_Tick({
             Save-DraftText
             $doneText = switch ($script:EnhanceMode) {
                 'rephrase' { 'Rephrased — original available via Undo' }
-                'external-rephrase' { 'External text rephrased — Undo restores the previous draft' }
+                { $_ -like 'external-*' } { 'Ready — use Copy Back to App' }
                 default { 'Enhanced — nothing sent (↩ to undo)' }
             }
             Set-Status -Text $doneText -Tone 'ok' -ResetAfterMs 2800
+            Show-DoneGlow
         }
     }
 })

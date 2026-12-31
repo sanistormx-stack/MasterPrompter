@@ -45,24 +45,40 @@ function Save-Screenshot([string]$Name) {
     $file = [System.IO.File]::Create((Join-Path (Resolve-Path $ScreenshotDir) "$Name.png"))
     try { $encoder.Save($file) } finally { $file.Close() }
 }
-# Opens another program, presses Rephrase from Other App and returns the text it picked up
-function Get-PickedUpText([string]$Kind) {
+function Get-SourceTitle { [MasterPrompterNative.Win32]::WindowTitle([MasterPrompterNative.Win32]::FindSourceWindow([uint32]$PID)) }
+# Opens another program, runs the test against it and closes it again
+function Use-SourceApp([string]$Kind, [scriptblock]$Test) {
     $script:PromptBox.Text = 'my draft'
-    $child = Start-Process powershell -PassThru -ArgumentList '-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSScriptRoot\Source-Window.ps1`"", $Kind
+    $script:Received.Text = ''
+    if ($Kind -like 'web*') {
+        $page = ([Uri](Join-Path $PSScriptRoot "$Kind.html")).AbsoluteUri
+        $browser = @("$env:ProgramFiles\Google\Chrome\Application\chrome.exe", "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+        if (-not $browser) { throw 'Chrome or Edge is needed for the web page checks.' }
+        $child = Start-Process $browser -PassThru -ArgumentList '--no-first-run', '--no-default-browser-check', "--user-data-dir=`"$temp\$Kind`"", '--new-window', $page
+    } else {
+        $child = Start-Process powershell -PassThru -ArgumentList '-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSScriptRoot\Source-Window.ps1`"", $Kind
+    }
     try {
-        for ($i = 0; $i -lt 100; $i++) {
-            Wait-Ui 100
-            $hwnd = [MasterPrompterNative.Win32]::FindSourceWindow([uint32]$PID)
-            if ([MasterPrompterNative.Win32]::WindowTitle($hwnd) -eq "Source $Kind") { break }
-        }
+        for ($i = 0; $i -lt 150 -and (Get-SourceTitle) -notlike "Source $Kind*"; $i++) { Wait-Ui 100 }
+        Wait-Ui 700
+        & $Test
+    } finally {
+        & taskkill /PID $child.Id /T /F 2>&1 | Out-Null
         Wait-Ui 500
-        Start-ExternalRephrase; Wait-Job
-        if ($script:PromptBox.Text -ne 'result') {
-            Write-Host "  $Kind window: $($script:StatusHint.Text)"
-            return ''
-        }
-        return [string]$script:Received.Text
-    } finally { $child.Kill(); $child.WaitForExit() }
+    }
+}
+function Get-PickedUpText([string]$Mode = 'external-rephrase') {
+    Start-ExternalAction -Mode $Mode -Button $script:ExternalRephraseBtn; Wait-Job
+    if ($script:PromptBox.Text -ne 'result') { Write-Host "  status: $($script:StatusHint.Text)"; return '' }
+    return [string]$script:Received.Text
+}
+# The test windows show their current text in the title
+function Test-PutBack([string]$Name, [string]$Expected) {
+    Send-TextToApp
+    Wait-Ui 300
+    $title = Get-SourceTitle
+    Write-Host "  title: $title | status: $($script:StatusHint.Text)"
+    Check $Name ($title -like "*: $Expected*")
 }
 
 $repo = Split-Path -Parent $PSScriptRoot
@@ -113,10 +129,19 @@ try {
     Undo-LastEnhance
     Check 'undo restores cleared text' ($script:PromptBox.Text -eq 'result')
 
+    # Green pulse
+    if ([System.Windows.SystemParameters]::ClientAreaAnimation) {
+        Show-DoneGlow; Wait-Ui 600
+        Check 'green pulse shows when a result is ready' ($script:DoneGlow.Opacity -gt 0.3)
+        Save-Screenshot 'result-ready'
+        Wait-Ui 1300
+        Check 'green pulse fades out' ($script:DoneGlow.Opacity -eq 0)
+    }
+
     # Layout and pin button
-    foreach ($size in @(720, 500), @(800, 540)) {
+    foreach ($size in @(720, 540), @(800, 580)) {
         $script:Window.Width = $size[0]; $script:Window.Height = $size[1]; Wait-Ui 300
-        foreach ($name in 'CategoryCombo', 'ModelCombo', 'NewModelBtn', 'UndoBtn', 'CopyBtn', 'RephraseBtn', 'ExternalRephraseBtn', 'EnhanceBtn', 'ClearBtn') {
+        foreach ($name in 'CategoryCombo', 'ModelCombo', 'NewModelBtn', 'UndoBtn', 'CopyBtn', 'RephraseBtn', 'EnhanceBtn', 'ClearBtn', 'ExternalRephraseBtn', 'ExternalEnhanceBtn', 'PutBackBtn') {
             $control = $script:Window.FindName($name)
             $clip = [System.Windows.Controls.Primitives.LayoutInformation]::GetLayoutClip($control)
             Check "$name is not cut off at $($size -join 'x')" ($null -eq $clip)
@@ -140,18 +165,52 @@ try {
         'result'
     }
     [System.Windows.Forms.Clipboard]::SetText('my clipboard')
-    Check 'selected text is picked up' ((Get-PickedUpText 'selection') -eq 'second')
-    Check 'rephrase is not asked to expand the text' ($script:Received.Task -like 'Rephrase the text*')
-    Undo-LastEnhance
-    Check 'one undo after external rephrase restores the draft' ($script:PromptBox.Text -eq 'my draft')
-    Check 'whole field is picked up without a selection' ((Get-PickedUpText 'field') -eq 'first second')
-    Check 'text is copied from apps that hide it' ((Get-PickedUpText 'copy') -eq 'copied text')
+    Use-SourceApp 'selection' {
+        Check 'selected text is picked up' ((Get-PickedUpText) -eq 'second')
+        Check 'rephrase is not asked to expand the text' ($script:Received.Task -like 'Rephrase the text*')
+        Undo-LastEnhance
+        Check 'one undo after external rephrase restores the draft' ($script:PromptBox.Text -eq 'my draft')
+        Redo-LastChange
+        Test-PutBack 'copy back replaces only the selection' 'first result'
+    }
+    Use-SourceApp 'field' {
+        Check 'only text box is picked up without a selection' ((Get-PickedUpText 'external-enhance') -eq 'first second')
+        Check 'external master prompt uses the full workflow' (-not $script:Received.Task -and $script:Received.System -like '*ACTIVE CATEGORY*')
+        Test-PutBack 'copy back replaces the whole text box' 'result'
+        $script:PromptBox.Text = 'better result'
+        Test-PutBack 'copy back works a second time' 'better result'
+        $script:ExternalTarget.Text = 'something else'
+        $script:PromptBox.Text = 'overwritten'
+        Test-PutBack 'changed text is not overwritten' 'better result'
+    }
+    Use-SourceApp 'copy' {
+        Check 'text is copied from apps that hide it' ((Get-PickedUpText) -eq 'copied text')
+    }
+    Use-SourceApp 'password' {
+        Check 'password field is not read' ((Get-PickedUpText) -eq '')
+        Check 'draft is kept when nothing is found' ($script:PromptBox.Text -eq 'my draft')
+    }
+    Use-SourceApp 'web-one' {
+        Check 'chat box in a web page is picked up' ((Get-PickedUpText) -eq 'chat text')
+        $script:PromptBox.Text = "line one`r`nline two"
+        Test-PutBack 'copy back replaces the chat box text' 'line one*line two'
+    }
+    Use-SourceApp 'web-two' {
+        Start-ExternalAction -Mode 'external-rephrase' -Button $script:ExternalRephraseBtn
+        Wait-Ui 300
+        $boxes = @($script:ExternalChoice.Boxes)
+        Check 'several text boxes open a menu' ($script:ExternalChoice.Menu.IsOpen -and $boxes.Count -eq 2)
+        $item = $script:ExternalChoice.Menu.Items[2]
+        $item.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.MenuItem]::ClickEvent)))
+        Wait-Job
+        $script:ExternalChoice.Menu.IsOpen = $false
+        Check 'the chosen text box is used' ($script:Received.Text -eq 'second box')
+        Test-PutBack 'copy back targets the chosen text box' 'first box / result'
+    }
     Check 'clipboard is restored' ([System.Windows.Forms.Clipboard]::GetText() -eq 'my clipboard')
-    Check 'password field is not read' ((Get-PickedUpText 'password') -eq '')
-    Check 'draft is kept when nothing is found' ($script:PromptBox.Text -eq 'my draft')
 
     # Press animations
-    foreach ($name in 'CopyBtn', 'UndoBtn', 'RedoBtn', 'ClearBtn', 'RephraseBtn', 'ExternalRephraseBtn', 'NewModelBtn', 'EnhanceBtn') {
+    foreach ($name in 'CopyBtn', 'UndoBtn', 'RedoBtn', 'ClearBtn', 'RephraseBtn', 'ExternalRephraseBtn', 'ExternalEnhanceBtn', 'PutBackBtn', 'NewModelBtn', 'EnhanceBtn') {
         Check "$name shrinks when pressed" (Test-Press $script:Window.FindName($name))
     }
     # Same press on a button without the transform, to prove the check above can fail
@@ -159,7 +218,7 @@ try {
     if ($brokenXaml -eq $mainXaml.OuterXml) { throw 'No press transform found to remove; update this test.' }
     $broken = [Windows.Markup.XamlReader]::Parse($brokenXaml)
     $broken.Show(); Wait-Ui 300
-    Check 'press check catches a missing transform' (-not (Test-Press $broken.FindName('CopyBtn')))
+    Check 'press check catches a missing transform' (-not (Test-Press $broken.FindName('UndoBtn')))
     $broken.Close()
 
     Check 'app logged no errors' (-not (Test-Path $script:ErrorLogPath))

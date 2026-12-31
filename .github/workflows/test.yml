@@ -20,3 +20,19 @@ jobs:
           name: screenshots
           path: screenshots
           if-no-files-found: ignore
+      - name: Build the exe
+        shell: powershell
+        run: |
+          Set-PSRepository PSGallery -InstallationPolicy Trusted
+          '' | powershell -NoProfile -ExecutionPolicy Bypass -File Build-Exe.ps1
+          if (-not (Test-Path MasterPrompter.exe)) { throw 'No exe was built.' }
+          Add-Type -AssemblyName System.Drawing
+          [System.Drawing.Icon]::ExtractAssociatedIcon("$PWD\MasterPrompter.exe").ToBitmap().Save("$PWD\exe-icon.png")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MasterPrompter-test-build
+          path: MasterPrompter.exe
+      - name: Print screenshots
+        if: always()
+        shell: powershell
+        run: Get-ChildItem screenshots\*.png, exe-icon.png | ForEach-Object { "IMG $($_.Name) " + [Convert]::ToBase64String([IO.File]::ReadAllBytes($_.FullName)) }

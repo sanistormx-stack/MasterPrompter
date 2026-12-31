@@ -1,6 +1,7 @@
-# Runs the real app from a temporary copy, with the model call and app-name prompt stubbed.
+# Runs the real app from a temporary copy, with the model call stubbed.
 # Close Master Prompter first, then: powershell -STA -ExecutionPolicy Bypass -File tests\Test-App.ps1
-# It replaces the text on your clipboard.
+# It opens small test windows and uses your clipboard. Add -ScreenshotDir <folder> to save pictures of the window.
+param([string]$ScreenshotDir)
 $ErrorActionPreference = 'Stop'
 $failures = 0
 function Check([string]$Name, [bool]$Ok) {
@@ -33,6 +34,34 @@ function Test-Press($Button) {
     }
 }
 
+function Save-Screenshot([string]$Name) {
+    if (-not $ScreenshotDir) { return }
+    $bitmap = New-Object System.Windows.Media.Imaging.RenderTargetBitmap(
+        [int]($script:Window.ActualWidth * 2), [int]($script:Window.ActualHeight * 2), 192, 192, [System.Windows.Media.PixelFormats]::Pbgra32)
+    $bitmap.Render($script:Window)
+    $encoder = New-Object System.Windows.Media.Imaging.PngBitmapEncoder
+    $encoder.Frames.Add([System.Windows.Media.Imaging.BitmapFrame]::Create($bitmap))
+    New-Item -ItemType Directory $ScreenshotDir -Force | Out-Null
+    $file = [System.IO.File]::Create((Join-Path (Resolve-Path $ScreenshotDir) "$Name.png"))
+    try { $encoder.Save($file) } finally { $file.Close() }
+}
+# Opens another program, presses Rephrase from Other App and returns the text it picked up
+function Get-PickedUpText([string]$Kind) {
+    $script:PromptBox.Text = 'my draft'
+    $child = Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList '-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSScriptRoot\Source-Window.ps1`"", $Kind
+    try {
+        for ($i = 0; $i -lt 100; $i++) {
+            Wait-Ui 100
+            $hwnd = [MasterPrompterNative.Win32]::FindSourceWindow([uint32]$PID)
+            if ([MasterPrompterNative.Win32]::WindowTitle($hwnd) -eq "Source $Kind") { break }
+        }
+        Wait-Ui 500
+        Start-ExternalRephrase; Wait-Job
+        if ($script:PromptBox.Text -ne 'result') { return '' }
+        return [string]$script:Received.Text
+    } finally { $child.Kill(); $child.WaitForExit() }
+}
+
 $repo = Split-Path -Parent $PSScriptRoot
 $temp = Join-Path ([System.IO.Path]::GetTempPath()) ('mp-test-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory $temp | Out-Null
@@ -44,10 +73,8 @@ Copy-Item (Join-Path $repo 'categories.json') $temp
 
 $source = [System.IO.File]::ReadAllText((Join-Path $repo 'MasterPrompter.ps1'))
 $run = '$script:Window.ShowDialog() | Out-Null'
-$ask = '(?s)\[Microsoft\.VisualBasic\.Interaction\]::InputBox\(.*?\)\.Trim\(\)'
 if (-not $source.TrimEnd().EndsWith($run)) { throw 'The app no longer ends with ShowDialog; update this test.' }
-if ([regex]::Matches($source, $ask).Count -ne 1) { throw 'The app-name prompt changed; update this test.' }
-$source = [regex]::Replace($source.TrimEnd(), $ask, "'Word'")
+$source = $source.TrimEnd()
 $source = $source.Substring(0, $source.Length - $run.Length)
 $app = Join-Path $temp 'MasterPrompter.ps1'
 [System.IO.File]::WriteAllText($app, $source, (New-Object System.Text.UTF8Encoding($true)))
@@ -83,12 +110,42 @@ try {
     Undo-LastEnhance
     Check 'undo restores cleared text' ($script:PromptBox.Text -eq 'result')
 
-    $script:PromptBox.Text = 'my draft'
-    [System.Windows.Clipboard]::SetText('external text')
-    Start-ExternalRephrase; Wait-Job
-    Check 'external rephrase inserts the result' ($script:PromptBox.Text -eq 'result')
+    # Rephrase from Other App. The stubbed model records the text and the task it was given.
+    $script:Received = [hashtable]::Synchronized(@{})
+    [AppDomain]::CurrentDomain.SetData('MpReceived', $script:Received)
+    $script:CallAiScript = {
+        param($Provider, $ApiKey, $Model, $BaseUrl, $Temperature, $MaxTokens, $SystemPrompt, $UserText, $Task)
+        $received = [AppDomain]::CurrentDomain.GetData('MpReceived')
+        $received.Text = $UserText; $received.Task = $Task; $received.System = $SystemPrompt
+        'result'
+    }
+    [System.Windows.Forms.Clipboard]::SetText('my clipboard')
+    Check 'selected text is picked up' ((Get-PickedUpText 'selection') -eq 'second')
+    Check 'rephrase is not asked to expand the text' ($script:Received.Task -like 'Rephrase the text*')
     Undo-LastEnhance
     Check 'one undo after external rephrase restores the draft' ($script:PromptBox.Text -eq 'my draft')
+    Check 'whole field is picked up without a selection' ((Get-PickedUpText 'field') -eq 'first second')
+    Check 'text is copied from apps that hide it' ((Get-PickedUpText 'copy') -eq 'copied text')
+    Check 'clipboard is restored' ([System.Windows.Forms.Clipboard]::GetText() -eq 'my clipboard')
+    Check 'password field is not read' ((Get-PickedUpText 'password') -eq '')
+    Check 'draft is kept when nothing is found' ($script:PromptBox.Text -eq 'my draft')
+
+    # Layout and pin button
+    foreach ($size in @(720, 500), @(800, 540)) {
+        $script:Window.Width = $size[0]; $script:Window.Height = $size[1]; Wait-Ui 300
+        foreach ($name in 'CategoryCombo', 'ModelCombo', 'NewModelBtn', 'UndoBtn', 'CopyBtn', 'RephraseBtn', 'ExternalRephraseBtn', 'EnhanceBtn', 'ClearBtn') {
+            $control = $script:Window.FindName($name)
+            $clip = [System.Windows.Controls.Primitives.LayoutInformation]::GetLayoutClip($control)
+            Check "$name is not cut off at $($size -join 'x')" ($null -eq $clip)
+        }
+        Save-Screenshot "pinned-$($size -join 'x')"
+    }
+    $script:Config.pinned = $true; Sync-PinUI
+    Check 'pinned is green' ($script:PinBtn.Foreground.Color.ToString() -eq '#FF59D6A0')
+    $script:Config.pinned = $false; Sync-PinUI
+    Check 'not pinned is red' ($script:PinBtn.Foreground.Color.ToString() -eq '#FFF87171')
+    Wait-Ui 100
+    Save-Screenshot 'not-pinned'
 
     # Press animations
     foreach ($name in 'CopyBtn', 'UndoBtn', 'RedoBtn', 'ClearBtn', 'RephraseBtn', 'ExternalRephraseBtn', 'NewModelBtn', 'EnhanceBtn') {

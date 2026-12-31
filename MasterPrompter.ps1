@@ -13,7 +13,8 @@ Add-Type -AssemblyName WindowsBase
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Security
-Add-Type -AssemblyName Microsoft.VisualBasic
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
 
 # Single instance guard
 $script:Mutex = New-Object System.Threading.Mutex($false, 'Local\MasterPrompter_Composer_v3')
@@ -31,6 +32,7 @@ if (-not $script:Mutex.WaitOne(0, $false)) {
 $win32Code = @'
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace MasterPrompterNative {
     public static class Win32 {
@@ -48,6 +50,74 @@ namespace MasterPrompterNative {
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        public static extern uint GetClipboardSequenceNumber();
+
+        [DllImport("user32.dll")]
+        public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+
+        private delegate bool EnumProc(IntPtr hWnd, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool EnumWindows(EnumProc callback, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern int GetWindowLong(IntPtr hWnd, int index);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int max);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassName(IntPtr hWnd, StringBuilder text, int max);
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmGetWindowAttribute(IntPtr hWnd, int attribute, out int value, int size);
+
+        public static string WindowTitle(IntPtr hWnd) {
+            StringBuilder sb = new StringBuilder(256);
+            GetWindowText(hWnd, sb, sb.Capacity);
+            return sb.ToString();
+        }
+
+        public static string WindowClass(IntPtr hWnd) {
+            StringBuilder sb = new StringBuilder(256);
+            GetClassName(hWnd, sb, sb.Capacity);
+            return sb.ToString();
+        }
+
+        // Windows lists windows front to back, so the first match is the app used last.
+        // Always-on-top windows only count when nothing else is open.
+        public static IntPtr FindSourceWindow(uint ownPid) {
+            const int GWL_EXSTYLE = -20, WS_EX_TOPMOST = 0x8, WS_EX_TOOLWINDOW = 0x80, WS_EX_NOACTIVATE = 0x8000000, DWMWA_CLOAKED = 14;
+            IntPtr normal = IntPtr.Zero, topmost = IntPtr.Zero;
+            EnumWindows(delegate(IntPtr h, IntPtr l) {
+                uint pid;
+                GetWindowThreadProcessId(h, out pid);
+                if (pid == ownPid || !IsWindowVisible(h) || IsIconic(h)) return true;
+                int style = GetWindowLong(h, GWL_EXSTYLE);
+                if ((style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) != 0) return true;
+                int cloaked;
+                if (DwmGetWindowAttribute(h, DWMWA_CLOAKED, out cloaked, 4) == 0 && cloaked != 0) return true;
+                if (WindowTitle(h).Length == 0 || WindowClass(h) == "Progman") return true;
+                if ((style & WS_EX_TOPMOST) != 0) {
+                    if (topmost == IntPtr.Zero) topmost = h;
+                    return true;
+                }
+                normal = h;
+                return false;
+            }, IntPtr.Zero);
+            return normal != IntPtr.Zero ? normal : topmost;
+        }
     }
 }
 '@
@@ -532,7 +602,8 @@ $script:CallAiScript = {
         [double]$Temperature,
         [int]$MaxTokens,
         [string]$SystemPrompt,
-        [string]$UserText
+        [string]$UserText,
+        [string]$Task = "Work out the user's underlying goal silently, then rewrite and expand the draft prompt below. Output ONLY the improved prompt text, never your analysis."
     )
 
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -613,7 +684,7 @@ $script:CallAiScript = {
         return $cleaned.Trim()
     }
 
-    $wrappedUser = "Analyze the user's underlying goal first, then rewrite and expand the draft prompt below. Output ONLY the improved prompt text, nothing else.`n`n<draft>`n$UserText`n</draft>"
+    $wrappedUser = "$Task`n`n<draft>`n$UserText`n</draft>"
 
     if ($Provider -eq 'gemini') {
         $safeModel = $Model.Trim() -replace '^models/', ''
@@ -840,7 +911,7 @@ function Build-SystemPrompt {
 
 function Build-RephraseSystemPrompt {
     param([string]$SourceApp = '')
-    $sourceContext = if ($SourceApp) { "`n`nSOURCE APPLICATION CONTEXT: The user identified the source application as '$SourceApp'. Use that only to interpret terminology; do not claim access to the application or its other contents." } else { '' }
+    $sourceContext = if ($SourceApp) { "`n`nSOURCE APPLICATION CONTEXT: The text comes from the application '$SourceApp'. Use that only to interpret terminology; do not claim access to the application or its other contents." } else { '' }
     $base = @'
 You are a careful rephrasing assistant.
 
@@ -1436,7 +1507,7 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
                     <RowDefinition Height="56"/>
                     <RowDefinition Height="*"/>
                     <RowDefinition Height="Auto"/>
-                    <RowDefinition Height="104"/>
+                    <RowDefinition Height="Auto"/>
                 </Grid.RowDefinitions>
 
                 <!-- Header / Drag Strip -->
@@ -1456,7 +1527,7 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
                         <Border Width="1" Height="25" Background="#293244" Margin="16,0,12,0" VerticalAlignment="Center"/>
                         <Border x:Name="StatusDot" Width="7" Height="7" CornerRadius="4" Background="#59D6A0" Margin="0,0,7,0" VerticalAlignment="Center"/>
                         <TextBlock x:Name="StatusHint" Text="" Foreground="#A5AFC2" FontSize="11" VerticalAlignment="Center"
-                                   TextTrimming="CharacterEllipsis" MaxWidth="220"/>
+                                   TextTrimming="CharacterEllipsis" MaxWidth="220" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
                     </StackPanel>
 
                     <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,9,0">
@@ -1473,8 +1544,8 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
                                 ToolTip="Toggle Snow (❄)">
                             <TextBlock x:Name="SnowToggleLabel" Text="❄" FontSize="12"/>
                         </Button>
-                        <Button x:Name="PinBtn" Style="{StaticResource GhostIconBtn}" Height="30" MinWidth="48" Margin="0,0,2,0" ToolTip="Toggle always on top">
-                            <TextBlock x:Name="PinLabel" Text="Pinned" FontSize="10.5"/>
+                        <Button x:Name="PinBtn" Style="{StaticResource GhostIconBtn}" Height="30" MinWidth="48" Margin="0,0,2,0">
+                            <TextBlock Text="Pin" FontSize="11" FontWeight="SemiBold"/>
                         </Button>
                         <Button x:Name="ManageModelsBtn" Style="{StaticResource GhostIconBtn}" Height="30" Margin="0,0,5,0" ToolTip="Manage saved models &amp; settings">
                             <TextBlock Text="⚙" FontSize="12.5"/>
@@ -1506,7 +1577,7 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
                                 <TextBlock Text="YOUR PROMPT" Foreground="#AAB5CA" FontSize="10" FontWeight="SemiBold" VerticalAlignment="Center"/>
                             </StackPanel>
                             <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                                <Button x:Name="ClearBtn" Style="{StaticResource PillBtn}" Height="24" Padding="8,0" Margin="0,0,8,0"
+                                <Button x:Name="ClearBtn" Style="{StaticResource PillBtn}" Height="24" Padding="8,0"
                                         Foreground="#F3A0AA" AutomationProperties.Name="Clear this draft text"
                                         ToolTip="Clear only the text in this draft. Models, settings, and categories stay unchanged.">
                                     <StackPanel Orientation="Horizontal">
@@ -1514,9 +1585,6 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
                                         <TextBlock Text="Clear draft" FontSize="10"/>
                                     </StackPanel>
                                 </Button>
-                                <Border Background="#1A2230" BorderBrush="#2D3A50" BorderThickness="1" CornerRadius="6" Padding="8,3">
-                                    <TextBlock Text="CTRL  +  ENTER" Foreground="#8C9BB8" FontSize="9" FontWeight="SemiBold"/>
-                                </Border>
                             </StackPanel>
                         </Grid>
                         <Grid Grid.Row="1" Margin="0,7,0,0">
@@ -1559,18 +1627,11 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
                     </Grid>
                 </Border>
 
-                <!-- Bottom control shelf -->
-                <Border Grid.Row="3" Margin="18,0,18,14" Background="#151B26" BorderBrush="#283347" BorderThickness="1" CornerRadius="14" Padding="8,7">
-                    <Grid>
-                        <Grid.RowDefinitions>
-                            <RowDefinition Height="38"/>
-                            <RowDefinition Height="1"/>
-                            <RowDefinition Height="38"/>
-                        </Grid.RowDefinitions>
-                        <Border Grid.Row="1" Background="#283347" Margin="2,0"/>
-
+                <!-- Bottom controls -->
+                <StackPanel Grid.Row="3" Margin="18,0,18,18">
+                    <Grid Margin="0,0,0,8">
                         <!-- Context controls -->
-                        <StackPanel Grid.Row="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="2,0,0,0">
+                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Left">
                             <ComboBox x:Name="CategoryCombo" Style="{StaticResource PickerCombo}" MinWidth="118" MaxWidth="148" Margin="0,0,7,0"
                                       ToolTip="Starter &amp; custom categories (+ Create New...)"/>
                             <ComboBox x:Name="ModelCombo" Style="{StaticResource PickerCombo}" MinWidth="158" MaxWidth="220" Margin="0,0,7,0"
@@ -1579,43 +1640,51 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
                                 <TextBlock x:Name="NewModelLabel" Text="+ Model"/>
                             </Button>
                         </StackPanel>
-
                         <!-- Draft actions -->
-                        <StackPanel Grid.Row="2" Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Right" Margin="0,0,1,0">
+                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
                             <Button x:Name="UndoBtn" Style="{StaticResource PillBtn}" Width="38" Height="36" IsEnabled="False" Margin="0,0,6,0" Padding="0" ToolTip="Undo back to previous draft">
                                 <TextBlock Text="↩" FontSize="13"/>
                             </Button>
                             <Button x:Name="RedoBtn" Style="{StaticResource PillBtn}" Width="38" Height="36" IsEnabled="False" Margin="0,0,7,0" Padding="0" ToolTip="Redo the last undone draft change">
                                 <TextBlock Text="↪" FontSize="13"/>
                             </Button>
-                            <Button x:Name="CopyBtn" Style="{StaticResource PillBtn}" Height="36" Margin="0,0,7,0" Padding="13,0" ToolTip="Copy prompt to clipboard">
+                            <Button x:Name="CopyBtn" Style="{StaticResource PillBtn}" Height="36" Padding="13,0" ToolTip="Copy prompt to clipboard">
                                 <TextBlock x:Name="CopyLabel" Text="Copy"/>
-                            </Button>
-                            <Button x:Name="RephraseBtn" Style="{StaticResource PillBtn}" Height="36" Margin="0,0,7,0" Padding="12,0"
-                                    AutomationProperties.Name="Rephrase current prompt" ToolTip="Rephrase the current text while preserving its meaning">
-                                <StackPanel Orientation="Horizontal">
-                                    <TextBlock Text="↻" Foreground="#A9B8FF" FontSize="13" Margin="0,0,5,0"/>
-                                    <TextBlock Text="Rephrase"/>
-                                </StackPanel>
-                            </Button>
-                            <Button x:Name="ExternalRephraseBtn" Style="{StaticResource PillBtn}" Height="36" Margin="0,0,7,0" Padding="10,0"
-                                    AutomationProperties.Name="Rephrase from Other App" ToolTip="Rephrase text selected and copied from another application. You will be asked which app it came from.">
-                                <StackPanel Orientation="Horizontal">
-                                    <TextBlock Text="▣" Foreground="#91D9C0" FontSize="12" Margin="0,0,5,0"/>
-                                    <TextBlock Text="Rephrase from Other App"/>
-                                </StackPanel>
-                            </Button>
-                            <Button x:Name="EnhanceBtn" Style="{StaticResource SendBtn}" ToolTip="Analyze intent &amp; rewrite inside this box — nothing gets sent (Ctrl+Enter)">
-                                <StackPanel Orientation="Horizontal">
-                                    <TextBlock x:Name="EnhanceLabel" Text="Master Prompter"/>
-                                    <TextBlock x:Name="EnhanceArrow" Text=" ↵" Opacity="0.65" FontWeight="Normal"/>
-                                    <ProgressBar x:Name="ProcessingProgress" Width="28" Height="4" Margin="8,0,0,0" IsIndeterminate="True"
-                                                 Visibility="Collapsed" Foreground="#E5E9FF" Background="#4C5B9B"/>
-                                </StackPanel>
                             </Button>
                         </StackPanel>
                     </Grid>
-                </Border>
+
+                    <!-- Rewrite actions share the full width -->
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="2*"/>
+                            <ColumnDefinition Width="3*"/>
+                            <ColumnDefinition Width="3*"/>
+                        </Grid.ColumnDefinitions>
+                        <Button x:Name="RephraseBtn" Style="{StaticResource PillBtn}" Grid.Column="0" Height="38" Margin="0,0,7,0" Padding="12,0"
+                                AutomationProperties.Name="Rephrase current prompt" ToolTip="Rephrase the current text while preserving its meaning">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="↻" Foreground="#A9B8FF" FontSize="13" Margin="0,0,5,0"/>
+                                <TextBlock Text="Rephrase"/>
+                            </StackPanel>
+                        </Button>
+                        <Button x:Name="ExternalRephraseBtn" Style="{StaticResource PillBtn}" Grid.Column="1" Height="38" Margin="0,0,7,0" Padding="10,0"
+                                AutomationProperties.Name="Rephrase from Other App" ToolTip="Rephrases the text in the app you used last. No copying needed.">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="▣" Foreground="#91D9C0" FontSize="12" Margin="0,0,5,0"/>
+                                <TextBlock Text="Rephrase from Other App"/>
+                            </StackPanel>
+                        </Button>
+                        <Button x:Name="EnhanceBtn" Grid.Column="2" Style="{StaticResource SendBtn}" ToolTip="Analyze intent &amp; rewrite inside this box — nothing gets sent (Ctrl+Enter)">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock x:Name="EnhanceLabel" Text="Master Prompter"/>
+                                <TextBlock x:Name="EnhanceArrow" Text=" ↵" Opacity="0.65" FontWeight="Normal"/>
+                                <ProgressBar x:Name="ProcessingProgress" Width="28" Height="4" Margin="8,0,0,0" IsIndeterminate="True"
+                                             Visibility="Collapsed" Foreground="#E5E9FF" Background="#4C5B9B"/>
+                            </StackPanel>
+                        </Button>
+                    </Grid>
+                </StackPanel>
 
                 <!-- Corner Resize Thumb -->
                 <Thumb x:Name="ResizeThumb" Grid.Row="3" Width="14" Height="14" HorizontalAlignment="Right" VerticalAlignment="Bottom" Cursor="SizeNWSE" Margin="0,0,3,3">
@@ -1659,7 +1728,6 @@ $script:AssistToggleLabel = $script:Window.FindName('AssistToggleLabel')
 $script:SnowToggleBtn = $script:Window.FindName('SnowToggleBtn')
 $script:SnowCanvas = $script:Window.FindName('SnowCanvas')
 $script:PinBtn = $script:Window.FindName('PinBtn')
-$script:PinLabel = $script:Window.FindName('PinLabel')
 $script:ManageModelsBtn = $script:Window.FindName('ManageModelsBtn')
 $script:HideBtn = $script:Window.FindName('HideBtn')
 $script:CloseBtn = $script:Window.FindName('CloseBtn')
@@ -1737,12 +1805,14 @@ function Sync-PinUI {
     $script:Window.Topmost = [bool]$script:Config.pinned
     $bc = New-Object System.Windows.Media.BrushConverter
     if ($script:Config.pinned) {
-        $script:PinLabel.Text = 'Pinned'
-        $script:PinBtn.Foreground = $bc.ConvertFromString('#D8DFF0')
+        $state = 'Pinned: stays on top of other windows. Click to unpin.'
+        $script:PinBtn.Foreground = $bc.ConvertFromString('#59D6A0')
     } else {
-        $script:PinLabel.Text = 'Pin'
-        $script:PinBtn.Foreground = $bc.ConvertFromString('#6B707B')
+        $state = 'Not pinned: other windows can cover it. Click to pin.'
+        $script:PinBtn.Foreground = $bc.ConvertFromString('#F87171')
     }
+    $script:PinBtn.ToolTip = $state
+    [System.Windows.Automation.AutomationProperties]::SetName($script:PinBtn, $state)
 }
 
 function Sync-AssistUI {
@@ -2915,6 +2985,9 @@ function Start-Enhance {
         AddArgument([int]$active.settings.maxOutputTokens).
         AddArgument([string]$sysPrompt).
         AddArgument([string]$draft) | Out-Null
+    if ($Mode -ne 'enhance') {
+        $ps.AddArgument('Rephrase the text below. Output ONLY the rephrased text, never your analysis or notes about it.') | Out-Null
+    }
 
     $handle = $ps.BeginInvoke()
     $script:CurrentRunspace = $rs
@@ -2958,21 +3031,111 @@ function Redo-LastChange {
     Set-Status -Text 'Draft change restored' -Tone 'ok' -ResetAfterMs 1600
 }
 
+function Get-SourceApp {
+    $hwnd = [MasterPrompterNative.Win32]::FindSourceWindow([uint32]$PID)
+    if ($hwnd -eq [IntPtr]::Zero) { return $null }
+    [uint32]$sourcePid = 0
+    [MasterPrompterNative.Win32]::GetWindowThreadProcessId($hwnd, [ref]$sourcePid) | Out-Null
+    $name = ''
+    try {
+        $process = Get-Process -Id $sourcePid
+        # Store apps share one host process, so their window title is the useful name
+        if ($process.ProcessName -eq 'ApplicationFrameHost') { $name = [MasterPrompterNative.Win32]::WindowTitle($hwnd) }
+        elseif ($process.Description) { $name = $process.Description }
+        else { $name = $process.ProcessName }
+    } catch { }
+    if (-not $name) { $name = 'the other app' }
+    return [pscustomobject]@{ Hwnd = $hwnd; Name = $name }
+}
+
+# Copies through the clipboard for apps that do not expose their text, then puts the old contents back
+function Copy-SelectionFromApp {
+    $backup = New-Object System.Windows.Forms.DataObject
+    try {
+        $old = [System.Windows.Forms.Clipboard]::GetDataObject()
+        $formats = if ($old) { @($old.GetFormats($false)) } else { @() }
+        foreach ($format in $formats) {
+            try { $data = $old.GetData($format, $false); if ($null -ne $data) { $backup.SetData($format, $false, $data) } } catch { }
+        }
+    } catch { return '' }
+    $saved = @($backup.GetFormats($false)).Count
+    if ($formats.Count -gt 0 -and $saved -eq 0) { return '' }
+
+    $before = [MasterPrompterNative.Win32]::GetClipboardSequenceNumber()
+    # Ctrl+Insert, because Ctrl+C would stop a running command in a terminal
+    [System.Windows.Forms.SendKeys]::SendWait('^{INSERT}')
+    for ($i = 0; $i -lt 20 -and [MasterPrompterNative.Win32]::GetClipboardSequenceNumber() -eq $before; $i++) { Start-Sleep -Milliseconds 25 }
+    if ([MasterPrompterNative.Win32]::GetClipboardSequenceNumber() -eq $before) { return '' }
+    Start-Sleep -Milliseconds 50
+    try {
+        return [System.Windows.Forms.Clipboard]::GetText()
+    } catch { return '' } finally {
+        try {
+            if ($saved -gt 0) { [System.Windows.Forms.Clipboard]::SetDataObject($backup, $true, 5, 50) } else { [System.Windows.Forms.Clipboard]::Clear() }
+        } catch { }
+    }
+}
+
+# Returns the selected text in the foreground app, or the whole text field when nothing is selected
+function Read-ForegroundText {
+    param([string]$WindowClass)
+    $limit = 20001
+    $isTerminal = $WindowClass -match '^(ConsoleWindowClass|CASCADIA_HOSTING_WINDOW_CLASS|mintty|PuTTY|VirtualConsoleClass)$'
+    $field = ''
+    try {
+        $element = [System.Windows.Automation.AutomationElement]::FocusedElement
+        if ($element) {
+            if ($element.Current.IsPassword) { return '' }
+            $textPattern = $null; $valuePattern = $null
+            $hasText = $element.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$textPattern)
+            if ($hasText) {
+                $selected = (@($textPattern.GetSelection()) | ForEach-Object { $_.GetText($limit) }) -join "`r`n"
+                if (-not [string]::IsNullOrWhiteSpace($selected)) { return $selected }
+            }
+            if ($isTerminal) { return '' }
+            $hasValue = $element.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$valuePattern)
+            # A read-only element, such as a web page, is not a text field
+            if (-not $hasValue -or -not $valuePattern.Current.IsReadOnly) {
+                if ($hasText) { $field = $textPattern.DocumentRange.GetText($limit) }
+                elseif ($hasValue) { $field = $valuePattern.Current.Value }
+            }
+            if ($hasText -and -not [string]::IsNullOrWhiteSpace($field)) { return $field }
+        }
+    } catch { }
+    if ($isTerminal) { return '' }
+    $copied = Copy-SelectionFromApp
+    if (-not [string]::IsNullOrWhiteSpace($copied)) { return $copied }
+    return $field
+}
+
 function Start-ExternalRephrase {
     if ($script:IsBusy) { return }
-    try { $selectedText = [System.Windows.Clipboard]::GetText([System.Windows.TextDataFormat]::UnicodeText) } catch { $selectedText = '' }
-    if ([string]::IsNullOrWhiteSpace($selectedText)) {
-        Set-Status -Text 'Copy selected text in the other app first' -Tone 'warn' -ResetAfterMs 2600
+    if (-not (Get-ActiveModel)) { Open-ModelModal -IsFirstLaunch | Out-Null; return }
+
+    $source = Get-SourceApp
+    if (-not $source) {
+        Set-Status -Text 'No other app window is open' -Tone 'warn' -ResetAfterMs 3000
         return
     }
 
-    $sourceApp = [Microsoft.VisualBasic.Interaction]::InputBox(
-        "Which application did you copy this selected text from? This helps the model interpret app-specific terms.",
-        'Rephrase from Other App',
-        ''
-    ).Trim()
-    if (-not $sourceApp) {
-        Set-Status -Text 'Source app not provided — nothing was sent' -Tone 'default' -ResetAfterMs 2000
+    $text = ''
+    try {
+        [MasterPrompterNative.Win32]::SetForegroundWindow($source.Hwnd) | Out-Null
+        for ($i = 0; $i -lt 20 -and [MasterPrompterNative.Win32]::GetForegroundWindow() -ne $source.Hwnd; $i++) { Start-Sleep -Milliseconds 25 }
+        if ([MasterPrompterNative.Win32]::GetForegroundWindow() -eq $source.Hwnd) {
+            Start-Sleep -Milliseconds 120
+            $text = [string](Read-ForegroundText -WindowClass ([MasterPrompterNative.Win32]::WindowClass($source.Hwnd)))
+        }
+    } finally {
+        $script:Window.Activate() | Out-Null
+    }
+
+    if ([string]::IsNullOrWhiteSpace($text)) {
+        Set-Status -Text "Select some text first in $($source.Name)" -Tone 'warn' -ResetAfterMs 5000
+        return
+    }
+    if ($text.Length -gt 20000) {
+        Set-Status -Text 'Too much text: select 20,000 letters or less' -Tone 'warn' -ResetAfterMs 5000
         return
     }
 
@@ -2980,9 +3143,9 @@ function Start-ExternalRephrase {
     $script:RedoStack.Clear()
     $script:UndoBtn.IsEnabled = $true
     $script:RedoBtn.IsEnabled = $false
-    $script:PromptBox.Text = $selectedText.TrimEnd()
+    $script:PromptBox.Text = $text.TrimEnd()
     $script:PromptBox.CaretIndex = $script:PromptBox.Text.Length
-    $script:ExternalSourceApp = $sourceApp
+    $script:ExternalSourceApp = $source.Name
     Start-Enhance -Mode 'external-rephrase'
     $script:ExternalSourceApp = ''
 }
@@ -3224,6 +3387,12 @@ $script:ManageModelsBtn.Add_Click({ Open-ManageModelsModal })
 $script:EnhanceBtn.Add_Click({ Start-Enhance })
 $script:RephraseBtn.Add_Click({ Start-Enhance -Mode 'rephrase' })
 $script:ExternalRephraseBtn.Add_Click({ Start-ExternalRephrase })
+$script:ExternalRephraseBtn.Add_ToolTipOpening({
+    $source = Get-SourceApp
+    $script:ExternalRephraseBtn.ToolTip = if ($source) {
+        "Rephrases your selected text, or the whole text field, from $($source.Name). No copying needed."
+    } else { 'Open another app with some text first.' }
+})
 $script:ClearBtn.Add_Click({ Clear-AllPromptText })
 $script:UndoBtn.Add_Click({ Undo-LastEnhance })
 $script:RedoBtn.Add_Click({ Redo-LastChange })

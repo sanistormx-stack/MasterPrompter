@@ -13,4 +13,10 @@ jobs:
       - uses: actions/checkout@v4
       - name: Run app checks in Windows PowerShell 5.1
         shell: cmd
-        run: powershell -NoProfile -STA -ExecutionPolicy Bypass -File tests\Test-App.ps1
+        run: powershell -NoProfile -STA -ExecutionPolicy Bypass -File tests\Test-App.ps1 -ScreenshotDir screenshots
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screenshots
+          path: screenshots
+          if-no-files-found: ignore

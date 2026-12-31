@@ -1188,7 +1188,9 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
                         <Border x:Name="Bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
-                                BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="8" Padding="{TemplateBinding Padding}">
+                                BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="8" Padding="{TemplateBinding Padding}"
+                                RenderTransformOrigin="0.5,0.5">
+                            <Border.RenderTransform><ScaleTransform ScaleX="1" ScaleY="1"/></Border.RenderTransform>
                             <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
                         </Border>
                         <ControlTemplate.Triggers>
@@ -1684,54 +1686,10 @@ $script:EnhanceArrow = $script:Window.FindName('EnhanceArrow')
 $script:ProcessingProgress = $script:Window.FindName('ProcessingProgress')
 $script:ResizeThumb = $script:Window.FindName('ResizeThumb')
 
-function Enable-MacModalTransition {
-    param([System.Windows.Window]$ModalWindow)
-    $scale = New-Object System.Windows.Media.ScaleTransform(0.96, 0.96)
-    $ModalWindow.RenderTransform = $scale
-    $ModalWindow.RenderTransformOrigin = New-Object System.Windows.Point(0.5, 0.5)
-    $ModalWindow.Opacity = 0
-    $state = @{ Window = $ModalWindow; Closing = $false }
-
-    $ModalWindow.Add_ContentRendered({
-        $ease = New-Object System.Windows.Media.Animation.CubicEase
-        $ease.EasingMode = [System.Windows.Media.Animation.EasingMode]::EaseOut
-        $duration = [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(180))
-        $fade = New-Object System.Windows.Media.Animation.DoubleAnimation
-        $fade.To = 1; $fade.Duration = $duration; $fade.EasingFunction = $ease
-        $scaleX = New-Object System.Windows.Media.Animation.DoubleAnimation
-        $scaleX.To = 1; $scaleX.Duration = $duration; $scaleX.EasingFunction = $ease
-        $scaleY = New-Object System.Windows.Media.Animation.DoubleAnimation
-        $scaleY.To = 1; $scaleY.Duration = $duration; $scaleY.EasingFunction = $ease
-        $sender.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $fade)
-        $sender.RenderTransform.BeginAnimation([System.Windows.Media.ScaleTransform]::ScaleXProperty, $scaleX)
-        $sender.RenderTransform.BeginAnimation([System.Windows.Media.ScaleTransform]::ScaleYProperty, $scaleY)
-    }.GetNewClosure())
-
-    $ModalWindow.Add_Closing({
-        param($sender, $eventArgs)
-        if ($state.Closing) { return }
-        $eventArgs.Cancel = $true
-        $state.Closing = $true
-        $ease = New-Object System.Windows.Media.Animation.CubicEase
-        $ease.EasingMode = [System.Windows.Media.Animation.EasingMode]::EaseIn
-        $duration = [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(140))
-        $fade = New-Object System.Windows.Media.Animation.DoubleAnimation
-        $fade.To = 0; $fade.Duration = $duration; $fade.EasingFunction = $ease
-        $scaleX = New-Object System.Windows.Media.Animation.DoubleAnimation
-        $scaleX.To = 0.97; $scaleX.Duration = $duration; $scaleX.EasingFunction = $ease
-        $scaleY = New-Object System.Windows.Media.Animation.DoubleAnimation
-        $scaleY.To = 0.97; $scaleY.Duration = $duration; $scaleY.EasingFunction = $ease
-        $fade.Add_Completed({ $state.Window.Close() }.GetNewClosure())
-        $sender.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $fade)
-        $sender.RenderTransform.BeginAnimation([System.Windows.Media.ScaleTransform]::ScaleXProperty, $scaleX)
-        $sender.RenderTransform.BeginAnimation([System.Windows.Media.ScaleTransform]::ScaleYProperty, $scaleY)
-    }.GetNewClosure())
-}
-
 # Restore window size & position
 $workArea = [System.Windows.SystemParameters]::WorkArea
-$script:Window.Width = [math]::Max(680, [double]$script:Config.window.width)
-$script:Window.Height = [math]::Max(430, [double]$script:Config.window.height)
+$script:Window.Width = [math]::Max($script:Window.MinWidth, [double]$script:Config.window.width)
+$script:Window.Height = [math]::Max($script:Window.MinHeight, [double]$script:Config.window.height)
 if ($null -ne $script:Config.window.left -and $null -ne $script:Config.window.top) {
     $l = [double]$script:Config.window.left
     $t = [double]$script:Config.window.top
@@ -2928,7 +2886,8 @@ function Start-Enhance {
         $sysPrompt = Build-SystemPrompt $cat
     }
 
-    $script:UndoStack.Push($draft)
+    # Start-ExternalRephrase already pushed the draft it replaced
+    if ($Mode -ne 'external-rephrase') { $script:UndoStack.Push($draft) }
     $script:RedoStack.Clear()
     $script:UndoBtn.IsEnabled = $true
     $script:RedoBtn.IsEnabled = $false
@@ -3017,9 +2976,10 @@ function Start-ExternalRephrase {
         return
     }
 
-    $priorDraft = [string]$script:PromptBox.Text
-    if ($priorDraft) { $script:UndoStack.Push($priorDraft) }
+    $script:UndoStack.Push([string]$script:PromptBox.Text)
     $script:RedoStack.Clear()
+    $script:UndoBtn.IsEnabled = $true
+    $script:RedoBtn.IsEnabled = $false
     $script:PromptBox.Text = $selectedText.TrimEnd()
     $script:PromptBox.CaretIndex = $script:PromptBox.Text.Length
     $script:ExternalSourceApp = $sourceApp

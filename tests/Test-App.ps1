@@ -22,10 +22,15 @@ function Test-Press($Button) {
     $setPressed = [System.Windows.Controls.Primitives.ButtonBase].GetMethod('SetIsPressed', [System.Reflection.BindingFlags]'Instance,NonPublic')
     try {
         $setPressed.Invoke($Button, @($true)) | Out-Null
-        Wait-Ui 100
+        Wait-Ui 150
+        $transform = $Button.Template.FindName('Bd', $Button).RenderTransform
+        $shrinks = $transform -is [System.Windows.Media.ScaleTransform] -and $transform.ScaleX -lt 1
         $setPressed.Invoke($Button, @($false)) | Out-Null
-        return $true
-    } catch { return $false }
+        return $shrinks
+    } catch {
+        Write-Host "  press error: $($_.Exception.GetBaseException().Message)"
+        return $false
+    }
 }
 
 $repo = Split-Path -Parent $PSScriptRoot
@@ -87,10 +92,11 @@ try {
 
     # Press animations
     foreach ($name in 'CopyBtn', 'UndoBtn', 'RedoBtn', 'ClearBtn', 'RephraseBtn', 'ExternalRephraseBtn', 'NewModelBtn', 'EnhanceBtn') {
-        Check "$name can be pressed" (Test-Press $script:Window.FindName($name))
+        Check "$name shrinks when pressed" (Test-Press $script:Window.FindName($name))
     }
     # Same press on a button without the transform, to prove the check above can fail
     $brokenXaml = [regex]::Replace($mainXaml.OuterXml, '<Border\.RenderTransform.*?</Border\.RenderTransform>', '')
+    if ($brokenXaml -eq $mainXaml.OuterXml) { throw 'No press transform found to remove; update this test.' }
     $broken = [Windows.Markup.XamlReader]::Parse($brokenXaml)
     $broken.Show(); Wait-Ui 300
     Check 'press check catches a missing transform' (-not (Test-Press $broken.FindName('CopyBtn')))

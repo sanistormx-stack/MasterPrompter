@@ -1036,7 +1036,54 @@ If the intended meaning or a key reference is too ambiguous to rephrase confiden
 }
 
 # Shared dark modal XAML resource block helper
-$script:SharedDarkStyles = @'
+# Used by the main window and every dialog; T.Muted is the bar's color
+$script:ScrollBarStyle = @'
+        <Style TargetType="ScrollBar">
+            <Setter Property="Width" Value="8"/>
+            <Setter Property="MinWidth" Value="8"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ScrollBar">
+                        <Grid Background="Transparent">
+                            <Track x:Name="PART_Track" IsDirectionReversed="True">
+                                <Track.DecreaseRepeatButton><RepeatButton x:Name="Back" Command="ScrollBar.PageUpCommand" Focusable="False" Opacity="0"/></Track.DecreaseRepeatButton>
+                                <Track.Thumb>
+                                    <Thumb>
+                                        <Thumb.Template>
+                                            <ControlTemplate TargetType="Thumb">
+                                                <Border x:Name="Bar" Background="{DynamicResource T.Muted}" Opacity="0.5" CornerRadius="3" Margin="1"/>
+                                                <ControlTemplate.Triggers>
+                                                    <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bar" Property="Opacity" Value="0.9"/></Trigger>
+                                                </ControlTemplate.Triggers>
+                                            </ControlTemplate>
+                                        </Thumb.Template>
+                                    </Thumb>
+                                </Track.Thumb>
+                                <Track.IncreaseRepeatButton><RepeatButton x:Name="Forward" Command="ScrollBar.PageDownCommand" Focusable="False" Opacity="0"/></Track.IncreaseRepeatButton>
+                            </Track>
+                        </Grid>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="Orientation" Value="Horizontal">
+                                <Setter TargetName="PART_Track" Property="IsDirectionReversed" Value="False"/>
+                                <Setter TargetName="Back" Property="Command" Value="ScrollBar.PageLeftCommand"/>
+                                <Setter TargetName="Forward" Property="Command" Value="ScrollBar.PageRightCommand"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+            <Style.Triggers>
+                <Trigger Property="Orientation" Value="Horizontal">
+                    <Setter Property="Width" Value="Auto"/>
+                    <Setter Property="Height" Value="8"/>
+                    <Setter Property="MinHeight" Value="8"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+'@
+
+$script:SharedDarkStyles = $script:ScrollBarStyle + @'
+        <SolidColorBrush x:Key="T.Muted" Color="#8E939E"/>
         <Style TargetType="TextBlock">
             <Setter Property="Foreground" Value="#D6D9E0"/>
             <Setter Property="FontSize" Value="12.5"/>
@@ -1291,30 +1338,7 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
         ResizeMode="NoResize"
         FontFamily="Segoe UI">
     <Window.Resources>
-        <Style TargetType="ScrollBar">
-            <Setter Property="Width" Value="6"/>
-            <Setter Property="MinWidth" Value="6"/>
-            <Setter Property="Background" Value="Transparent"/>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="ScrollBar">
-                        <Grid Background="Transparent">
-                            <Track x:Name="PART_Track" IsDirectionReversed="True">
-                                <Track.Thumb>
-                                    <Thumb>
-                                        <Thumb.Template>
-                                            <ControlTemplate TargetType="Thumb">
-                                                <Border Background="#3A3D45" CornerRadius="3" Margin="1,2"/>
-                                            </ControlTemplate>
-                                        </Thumb.Template>
-                                    </Thumb>
-                                </Track.Thumb>
-                            </Track>
-                        </Grid>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
+        <!--ScrollBarStyle-->
 
         <!-- The Master Prompter logo, same drawing as MasterPrompter.ico -->
         <DrawingImage x:Key="Logo">
@@ -1488,6 +1512,66 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
                             </Setter.Value>
                         </Setter>
                     </Style>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Menus, styled like the drop-down lists -->
+        <Style TargetType="ContextMenu">
+            <Setter Property="Foreground" Value="{DynamicResource T.Text}"/>
+            <Setter Property="FontFamily" Value="Segoe UI"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ContextMenu">
+                        <Border Background="{DynamicResource T.Panel}" BorderBrush="{DynamicResource T.Border}" BorderThickness="1" CornerRadius="12" Padding="5">
+                            <ScrollViewer VerticalScrollBarVisibility="Auto">
+                                <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Cycle"/>
+                            </ScrollViewer>
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style TargetType="MenuItem">
+            <Setter Property="Foreground" Value="{DynamicResource T.Text}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="MenuItem">
+                        <Border x:Name="ItemBd" Background="Transparent" CornerRadius="6" Padding="6,6,9,6">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="20"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock x:Name="Check" Text="✓" Foreground="{DynamicResource T.Accent}" FontWeight="Bold" VerticalAlignment="Center" Visibility="Hidden"/>
+                                <ContentPresenter Grid.Column="1" ContentSource="Header" VerticalAlignment="Center"/>
+                                <TextBlock x:Name="Arrow" Grid.Column="2" Text="›" Foreground="{DynamicResource T.Muted}" Margin="16,0,0,0" VerticalAlignment="Center" Visibility="Collapsed"/>
+                                <Popup x:Name="PART_Popup" Placement="Right" HorizontalOffset="10" VerticalOffset="-12" AllowsTransparency="True" Focusable="False"
+                                       IsOpen="{Binding IsSubmenuOpen, RelativeSource={RelativeSource TemplatedParent}}">
+                                    <Border Background="{DynamicResource T.Panel}" BorderBrush="{DynamicResource T.Border}" BorderThickness="1" CornerRadius="12" Padding="5">
+                                        <ScrollViewer VerticalScrollBarVisibility="Auto">
+                                            <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Cycle"/>
+                                        </ScrollViewer>
+                                    </Border>
+                                </Popup>
+                            </Grid>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsHighlighted" Value="True"><Setter TargetName="ItemBd" Property="Background" Value="{DynamicResource T.Border}"/></Trigger>
+                            <Trigger Property="IsChecked" Value="True"><Setter TargetName="Check" Property="Visibility" Value="Visible"/></Trigger>
+                            <Trigger Property="HasItems" Value="True"><Setter TargetName="Arrow" Property="Visibility" Value="Visible"/></Trigger>
+                            <Trigger Property="IsEnabled" Value="False"><Setter Property="Foreground" Value="{DynamicResource T.Muted}"/></Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="{x:Static MenuItem.SeparatorStyleKey}" TargetType="Separator">
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Separator"><Border Height="1" Margin="8,5" Background="{DynamicResource T.Border}"/></ControlTemplate>
                 </Setter.Value>
             </Setter>
         </Style>
@@ -1747,7 +1831,7 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
             HorizontalAlignment="Left" VerticalAlignment="Top" IsHitTestVisible="False" Panel.ZIndex="20"/>
     </Grid>
 </Window>
-'@
+'@.Replace('<!--ScrollBarStyle-->', $script:ScrollBarStyle)
 
 $reader = New-Object System.Xml.XmlNodeReader($mainXaml)
 $script:Window = [Windows.Markup.XamlReader]::Load($reader)
@@ -3266,6 +3350,13 @@ function Use-Theme {
     }
 }
 
+function New-Menu {
+    # A menu opens outside the window, so it needs the window's theme and styles passed to it
+    $menu = New-Object System.Windows.Controls.ContextMenu
+    $menu.Resources.MergedDictionaries.Add($script:Window.Resources)
+    return $menu
+}
+
 function Add-MenuItem {
     param($Menu, [string]$Text, [scriptblock]$Action, [bool]$Checked = $false)
     $item = New-Object System.Windows.Controls.MenuItem
@@ -3277,7 +3368,7 @@ function Add-MenuItem {
 }
 
 function Open-SettingsMenu {
-    $menu = New-Object System.Windows.Controls.ContextMenu
+    $menu = New-Menu
     Add-MenuItem $menu 'Models and API keys...' { Open-ManageModelsModal } | Out-Null
     Add-MenuItem $menu 'Categories...' { Open-ManageCategoriesModal } | Out-Null
     $menu.Items.Add((New-Object System.Windows.Controls.Separator)) | Out-Null
@@ -3718,7 +3809,7 @@ function Use-ExternalText {
 
 function Show-TextBoxMenu {
     param($Boxes, $Source, [string]$Mode, $Button)
-    $menu = New-Object System.Windows.Controls.ContextMenu
+    $menu = New-Menu
     $title = New-Object System.Windows.Controls.MenuItem
     $title.Header = "Which text in $($Source.Name)?"
     $title.IsEnabled = $false

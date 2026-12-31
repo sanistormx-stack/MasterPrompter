@@ -272,6 +272,10 @@ try {
     Open-SettingsMenu; Wait-Ui 200
     $themeMenu = @($script:SettingsMenu.Items | Where-Object { $_ -is [System.Windows.Controls.MenuItem] -and $_.Header -eq 'Theme' })[0]
     Check 'settings menu offers every theme and marks the current one' ($themeMenu.Items.Count -eq $script:Themes.Count + 1 -and (@($themeMenu.Items | Where-Object IsChecked).Header -join ',') -eq 'Midnight')
+    $themeMenu.IsSubmenuOpen = $true; Wait-Ui 400
+    $sheet = [System.Windows.PresentationSource]::FromVisual($themeMenu.Items[0]).RootVisual.Child
+    while ($sheet -and -not ($sheet -is [System.Windows.Controls.Border])) { $sheet = [System.Windows.Media.VisualTreeHelper]::GetChild($sheet, 0) }
+    Check 'the theme menu opens in the colors of the theme' ("$($sheet.Background)" -eq "$($script:Window.Resources['T.Panel'])" -and "$($themeMenu.Foreground)" -eq "$($script:Window.Resources['T.Text'])")
     $script:SettingsMenu.IsOpen = $false
     Use-Theme 'Ocean'
     Check 'a chosen theme is saved' ((Load-Config).theme -eq 'Ocean')

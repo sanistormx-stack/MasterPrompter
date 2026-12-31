@@ -192,7 +192,10 @@ try {
     $top = $script:Window.Top
     Save-Screenshot 'tab-unlocked'
     $script:TabPinBtn.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent)))
+    Check 'locked tab pin is green' ($script:TabPinBtn.Foreground.Color.ToString() -eq '#FF59D6A0')
+    Wait-Ui 100
     Save-Screenshot 'tab-locked'
+    Write-Host "IMG tab-locked.png $([Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path (Resolve-Path $ScreenshotDir) 'tab-locked.png'))))"
     Move-Mouse -20
     Check 'pinned tab does not move or open when dragged' ($script:Window.Top -eq $top -and $script:SideState -eq 'hidden')
     Move-Mouse 0

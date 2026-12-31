@@ -227,6 +227,7 @@ try {
     $script:CallAiScript = { throw 'no connection' }
     Start-Enhance; Wait-Job
     Check 'a failed rewrite keeps the text and adds no undo step' ($script:PromptBox.Text -eq 'result' -and $script:UndoStack.Count -eq $steps)
+    Check 'a failed rewrite shows the reason first' ($script:StatusHint.Text -like 'no connection*')
     $script:CallAiScript = { 'result' }
 
     # Green pulse

@@ -1084,6 +1084,8 @@ $script:ScrollBarStyle = @'
 
 $script:SharedDarkStyles = $script:ScrollBarStyle + @'
         <SolidColorBrush x:Key="T.Muted" Color="#8E939E"/>
+        <!-- The corner where two scroll bars meet -->
+        <SolidColorBrush x:Key="{x:Static SystemColors.ControlBrushKey}" Color="Transparent"/>
         <Style TargetType="TextBlock">
             <Setter Property="Foreground" Value="#D6D9E0"/>
             <Setter Property="FontSize" Value="12.5"/>
@@ -4389,7 +4391,8 @@ $script:PollTimer.Add_Tick({
                 $errMsg = 'Model returned empty output.'
             }
         } catch {
-            $errMsg = $_.Exception.Message
+            # The reason itself, without PowerShell's "Exception calling EndInvoke" around it
+            $errMsg = $_.Exception.GetBaseException().Message
         } finally {
             Dispose-CurrentJob
             $script:IsBusy = $false

@@ -1,0 +1,11 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Source web-one</title>
+<p>Earlier message</p>
+<input aria-label="Search">
+<div role="textbox" aria-label="Message" contenteditable="true"><p>chat text</p></div>
+<script>
+const boxes = [...document.querySelectorAll('[role=textbox], textarea')];
+document.addEventListener('input', () => { document.title = 'Source web-one: ' + boxes.map(b => (b.value ?? b.innerText).replace(/\s+/g, ' ').trim()).join(' / '); });
+boxes[0].focus();
+</script>

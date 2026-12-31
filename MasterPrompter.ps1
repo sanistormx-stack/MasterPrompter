@@ -13,6 +13,8 @@ Add-Type -AssemblyName WindowsBase
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Security
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
 
 # Single instance guard
 $script:Mutex = New-Object System.Threading.Mutex($false, 'Local\MasterPrompter_Composer_v3')
@@ -30,6 +32,7 @@ if (-not $script:Mutex.WaitOne(0, $false)) {
 $win32Code = @'
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace MasterPrompterNative {
     public static class Win32 {
@@ -47,6 +50,106 @@ namespace MasterPrompterNative {
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        public static extern uint GetClipboardSequenceNumber();
+
+        [DllImport("user32.dll")]
+        public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+
+        private delegate bool EnumProc(IntPtr hWnd, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool EnumWindows(EnumProc callback, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern int GetWindowLong(IntPtr hWnd, int index);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int max);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassName(IntPtr hWnd, StringBuilder text, int max);
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmGetWindowAttribute(IntPtr hWnd, int attribute, out int value, int size);
+
+        public static string WindowTitle(IntPtr hWnd) {
+            StringBuilder sb = new StringBuilder(256);
+            GetWindowText(hWnd, sb, sb.Capacity);
+            return sb.ToString();
+        }
+
+        public static string WindowClass(IntPtr hWnd) {
+            StringBuilder sb = new StringBuilder(256);
+            GetClassName(hWnd, sb, sb.Capacity);
+            return sb.ToString();
+        }
+
+        // Hue 0-360, saturation and brightness 0-1
+        public static byte[] HsvToRgb(double h, double s, double v) {
+            double[] rgb = new double[3];
+            for (int i = 0; i < 3; i++) {
+                double k = (new double[] { 5, 3, 1 }[i] + h / 60) % 6;
+                rgb[i] = v - v * s * Math.Max(0, Math.Min(Math.Min(k, 4 - k), 1));
+            }
+            return new byte[] { (byte)Math.Round(rgb[0] * 255), (byte)Math.Round(rgb[1] * 255), (byte)Math.Round(rgb[2] * 255) };
+        }
+
+        public static double[] RgbToHsv(byte red, byte green, byte blue) {
+            double r = red / 255.0, g = green / 255.0, b = blue / 255.0;
+            double max = Math.Max(r, Math.Max(g, b)), d = max - Math.Min(r, Math.Min(g, b));
+            double h = d == 0 ? 0 : max == r ? ((g - b) / d + 6) % 6 : max == g ? (b - r) / d + 2 : (r - g) / d + 4;
+            return new double[] { h * 60, max == 0 ? 0 : d / max, max };
+        }
+
+        // Pixels of the colour wheel: angle is hue, distance from the middle is saturation
+        public static byte[] ColorWheel(int size) {
+            byte[] px = new byte[size * size * 4];
+            double c = size / 2.0;
+            for (int y = 0; y < size; y++) for (int x = 0; x < size; x++) {
+                double dx = x + 0.5 - c, dy = y + 0.5 - c, dist = Math.Sqrt(dx * dx + dy * dy);
+                if (dist > c) continue;
+                byte[] rgb = HsvToRgb((Math.Atan2(dy, dx) * 180 / Math.PI + 360) % 360, dist / c, 1);
+                int i = (y * size + x) * 4;
+                px[i] = rgb[2]; px[i + 1] = rgb[1]; px[i + 2] = rgb[0];
+                px[i + 3] = (byte)(255 * Math.Min(1, c - dist));
+            }
+            return px;
+        }
+
+        // Windows lists windows front to back, so the first match is the app used last.
+        // Always-on-top windows only count when nothing else is open.
+        public static IntPtr FindSourceWindow(uint ownPid) {
+            const int GWL_EXSTYLE = -20, WS_EX_TOPMOST = 0x8, WS_EX_TOOLWINDOW = 0x80, WS_EX_NOACTIVATE = 0x8000000, DWMWA_CLOAKED = 14;
+            IntPtr normal = IntPtr.Zero, topmost = IntPtr.Zero;
+            EnumWindows(delegate(IntPtr h, IntPtr l) {
+                uint pid;
+                GetWindowThreadProcessId(h, out pid);
+                if (pid == ownPid || !IsWindowVisible(h) || IsIconic(h)) return true;
+                int style = GetWindowLong(h, GWL_EXSTYLE);
+                if ((style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) != 0) return true;
+                int cloaked;
+                if (DwmGetWindowAttribute(h, DWMWA_CLOAKED, out cloaked, 4) == 0 && cloaked != 0) return true;
+                if (WindowTitle(h).Length == 0 || WindowClass(h) == "Progman") return true;
+                if ((style & WS_EX_TOPMOST) != 0) {
+                    if (topmost == IntPtr.Zero) topmost = h;
+                    return true;
+                }
+                normal = h;
+                return false;
+            }, IntPtr.Zero);
+            return normal != IntPtr.Zero ? normal : topmost;
+        }
     }
 }
 '@
@@ -73,6 +176,7 @@ $script:Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 # Runtime state
 $script:MainHwnd = [IntPtr]::Zero
 $script:UndoStack = New-Object System.Collections.Generic.Stack[string]
+$script:RedoStack = New-Object System.Collections.Generic.Stack[string]
 $script:IsBusy = $false
 $script:CurrentJob = $null
 $script:CurrentRunspace = $null
@@ -88,6 +192,26 @@ $script:SnowFlakes = New-Object System.Collections.Generic.List[object]
 $script:SnowRng = New-Object System.Random
 $script:SnowPhase = 0.0
 $script:BootWarning = ''
+$script:Started = $false
+$script:PromptScrollViewer = $null
+$script:PromptScrollTarget = 0.0
+$script:PromptScrollTimer = $null
+$script:AssistHideTimer = $null
+$script:EnhanceMode = 'enhance'
+$script:EnhanceCaretIndex = 0
+$script:EnhanceSelectionStart = 0
+$script:EnhanceSelectionLength = 0
+$script:ExternalSourceApp = ''
+$script:ExternalTarget = $null
+$script:ExternalChoice = $null
+$script:SideState = 'open'
+$script:SideReturn = $null
+$script:SlideStep = $null
+$script:TabDrag = $null
+$script:ThemeUI = $null
+$script:PickMode = $false
+$script:SettingsMenu = $null
+$script:PinTask = $null
 
 # Active modal UI registries (kept on $script: so PS 5.1 event handlers never lose scope)
 $script:ModelModalUI = $null
@@ -130,22 +254,22 @@ $script:Providers = [ordered]@{
     openai = @{
         Label        = 'OpenAI'
         Short        = 'OpenAI'
-        DefaultModel = 'gpt-4o-mini'
+        DefaultModel = 'gpt-6-luna'
         KeyUrl       = 'https://platform.openai.com/api-keys'
         KeyPrefix    = 'sk-'
         KeyHint      = "OpenAI keys start with 'sk-'."
         NeedsKey     = $true
-        Presets      = @('gpt-4o-mini', 'gpt-4.1-mini', 'gpt-4.1')
+        Presets      = @('gpt-6-luna')
     }
     anthropic = @{
         Label        = 'Anthropic'
         Short        = 'Anthropic'
-        DefaultModel = 'claude-sonnet-4-20250514'
+        DefaultModel = 'claude-sonnet-5-6'
         KeyUrl       = 'https://console.anthropic.com/settings/keys'
         KeyPrefix    = 'sk-ant-'
         KeyHint      = "Anthropic keys start with 'sk-ant-'."
         NeedsKey     = $true
-        Presets      = @('claude-sonnet-4-20250514', 'claude-haiku-4-5-20251001')
+        Presets      = @('claude-sonnet-5-6', 'claude-opus-5-6', 'claude-haiku-5-5')
     }
     cohere = @{
         Label        = 'Cohere'
@@ -288,10 +412,20 @@ function Get-DefaultCategoriesData {
     }
 }
 
-function Save-Categories {
-    $json = $script:CategoriesData | ConvertTo-Json -Depth 10
-    [System.IO.File]::WriteAllText($script:CategoriesPath, $json, $script:Utf8NoBom)
+# Writes a new file first and then swaps it in, so a crash or full disk cannot leave half a file
+function Save-TextFile {
+    param([string]$Path, [string]$Text)
+    try {
+        [System.IO.File]::WriteAllText("$Path.tmp", $Text, $script:Utf8NoBom)
+        if (Test-Path $Path) { [System.IO.File]::Replace("$Path.tmp", $Path, [NullString]::Value) }
+        else { [System.IO.File]::Move("$Path.tmp", $Path) }
+    } catch {
+        $script:BootWarning = "Could not save $(Split-Path -Leaf $Path). Is the app folder write-protected?"
+        if ($script:Started) { Set-Status -Text $script:BootWarning -Tone 'warn' -ResetAfterMs 6000 }
+    }
 }
+
+function Save-Categories { Save-TextFile $script:CategoriesPath ($script:CategoriesData | ConvertTo-Json -Depth 10) }
 
 function Load-Categories {
     if (Test-Path $script:CategoriesPath) {
@@ -342,30 +476,54 @@ function Load-Categories {
     return $def
 }
 
+# Theme colours, in this order for every theme
+$script:ThemeKeys = 'Window', 'Panel', 'Button', 'Border', 'Text', 'Muted', 'Accent', 'Main', 'MainText', 'Copy', 'CopyText', 'Good', 'Bad'
+$script:Themes = [ordered]@{
+    Midnight = '#111621', '#131923', '#171D28', '#2B3547', '#EDF1FA', '#8C9BB8', '#A9B8FF', '#7186FF', '#FFFFFF', '#263A6B', '#FFFFFF', '#59D6A0', '#F87171'
+    Graphite = '#17181B', '#1E1F23', '#26282D', '#3A3D45', '#F0F0F2', '#A0A4AE', '#D5D8E0', '#E6E8EC', '#17181B', '#3A3D45', '#FFFFFF', '#59D6A0', '#F87171'
+    Forest   = '#0F1A16', '#13211C', '#182A23', '#2B463B', '#EAF5EF', '#8FB0A2', '#8FE0BC', '#28805B', '#FFFFFF', '#1D4A38', '#FFFFFF', '#59D6A0', '#F87171'
+    Sunset   = '#1F1420', '#281A28', '#332133', '#523550', '#FBEFF4', '#C09DB3', '#FFB38A', '#C84667', '#FFFFFF', '#5A2B47', '#FFFFFF', '#59D6A0', '#FF8A80'
+    Ocean    = '#0B1B26', '#0F2331', '#142C3D', '#25475E', '#E8F4FA', '#8AACC0', '#7FD4F5', '#0E7FA8', '#FFFFFF', '#12465F', '#FFFFFF', '#59D6A0', '#F98080'
+    Lavender = '#1A1628', '#211C33', '#2A2440', '#453B66', '#F3EFFC', '#A99FC6', '#CDB8FF', '#7F5AD6', '#FFFFFF', '#40307A', '#FFFFFF', '#59D6A0', '#FF8A8A'
+    Coffee   = '#1E1713', '#271E19', '#322721', '#523F34', '#F7EFE8', '#BBA593', '#F0C08A', '#A8622A', '#FFFFFF', '#5A3A22', '#FFFFFF', '#6FD6A0', '#FF8F80'
+    Contrast = '#000000', '#000000', '#141414', '#8A8A8A', '#FFFFFF', '#D0D0D0', '#FFE45C', '#FFD60A', '#000000', '#FFFFFF', '#000000', '#5CF2A8', '#FF9A9A'
+    Light    = '#F5F6FA', '#FFFFFF', '#FFFFFF', '#C9CFDC', '#1B2130', '#5A657A', '#4453C4', '#4453C4', '#FFFFFF', '#E1E5FB', '#2B378F', '#0B7A4B', '#C22F2F'
+    Paper    = '#FAF5EA', '#FFFDF7', '#FFFDF7', '#DDD0B8', '#33291C', '#6F604B', '#96501A', '#96501A', '#FFFFFF', '#F3E1C8', '#6E3A10', '#1F7545', '#B93227'
+    Mint     = '#EEF8F3', '#FFFFFF', '#FFFFFF', '#BEDACD', '#15302A', '#4C6B60', '#0A7558', '#0A7558', '#FFFFFF', '#D3EFE4', '#0A5641', '#0A7A4B', '#BE3030'
+    Rose     = '#FCF1F4', '#FFFFFF', '#FFFFFF', '#E6C6D0', '#3A1A26', '#7A5563', '#B32E5C', '#B32E5C', '#FFFFFF', '#F9DCE5', '#861E43', '#17754A', '#B42626'
+}
+
+function Test-LightTheme {
+    param([string]$Name)
+    return ([System.Windows.Media.ColorConverter]::ConvertFromString($script:Themes[$Name][0]).G -gt 128)
+}
+
 function Get-DefaultConfig {
     return [ordered]@{
         version          = 3
         activeModelId    = $null
         activeCategoryId = 'auto'
         pinned           = $true
-        assistVisible    = $true
+        assistVisible    = $false
+        compactLayout    = $true
+        tabPinned        = $false
+        tabTop           = $null
+        theme            = 'Midnight'
+        customColorsOn   = $false
+        customColors     = [ordered]@{}
+        taskbarAsked     = $false
         snowEnabled      = $false
         window           = [ordered]@{
             left   = $null
             top    = $null
-            width  = 690
-            height = 285
+            width  = 460
+            height = 380
         }
         models           = @()
     }
 }
 
-function Save-Config {
-    try {
-        $json = $script:Config | ConvertTo-Json -Depth 10
-        [System.IO.File]::WriteAllText($script:ConfigPath, $json, $script:Utf8NoBom)
-    } catch { }
-}
+function Save-Config { Save-TextFile $script:ConfigPath ($script:Config | ConvertTo-Json -Depth 10) }
 
 function Load-Config {
     $cfg = Get-DefaultConfig
@@ -380,25 +538,38 @@ function Load-Config {
             if ($loaded.PSObject.Properties['activeModelId']) { $cfg.activeModelId = if ($loaded.activeModelId) { [string]$loaded.activeModelId } else { $null } }
             if ($loaded.PSObject.Properties['activeCategoryId'] -and $loaded.activeCategoryId) { $cfg.activeCategoryId = [string]$loaded.activeCategoryId }
             if ($loaded.PSObject.Properties['pinned'] -and $null -ne $loaded.pinned) { $cfg.pinned = [bool]$loaded.pinned }
-            if ($loaded.PSObject.Properties['assistVisible'] -and $null -ne $loaded.assistVisible) { $cfg.assistVisible = [bool]$loaded.assistVisible }
+            if ($loaded.PSObject.Properties['tabPinned']) { $cfg.tabPinned = [bool]$loaded.tabPinned }
+            if ($loaded.PSObject.Properties['tabTop'] -and $null -ne $loaded.tabTop) { $cfg.tabTop = [double]$loaded.tabTop }
+            if ($loaded.PSObject.Properties['theme'] -and $script:Themes.Contains([string]$loaded.theme)) { $cfg.theme = [string]$loaded.theme }
+            if ($loaded.PSObject.Properties['customColorsOn']) { $cfg.customColorsOn = [bool]$loaded.customColorsOn }
+            if ($loaded.PSObject.Properties['taskbarAsked']) { $cfg.taskbarAsked = [bool]$loaded.taskbarAsked }
+            if ($loaded.PSObject.Properties['customColors'] -and $loaded.customColors) {
+                foreach ($entry in $loaded.customColors.PSObject.Properties) {
+                    if ([string]$entry.Value -match '^#[0-9A-Fa-f]{6}$') { $cfg.customColors[$entry.Name] = [string]$entry.Value }
+                }
+            }
+            # Sizes saved before the compact layout are too large for it
+            $isCompact = [bool]$loaded.PSObject.Properties['compactLayout']
+            if ($isCompact -and $loaded.PSObject.Properties['assistVisible'] -and $null -ne $loaded.assistVisible) { $cfg.assistVisible = [bool]$loaded.assistVisible }
             if ($loaded.PSObject.Properties['snowEnabled'] -and $null -ne $loaded.snowEnabled) { $cfg.snowEnabled = [bool]$loaded.snowEnabled }
             if ($loaded.PSObject.Properties['window'] -and $loaded.window) {
                 if ($loaded.window.PSObject.Properties['left'] -and $null -ne $loaded.window.left) { $cfg.window.left = [double]$loaded.window.left }
                 if ($loaded.window.PSObject.Properties['top'] -and $null -ne $loaded.window.top) { $cfg.window.top = [double]$loaded.window.top }
-                if ($loaded.window.PSObject.Properties['width'] -and $null -ne $loaded.window.width) { $cfg.window.width = [double]$loaded.window.width }
-                if ($loaded.window.PSObject.Properties['height'] -and $null -ne $loaded.window.height) { $cfg.window.height = [double]$loaded.window.height }
+                if ($isCompact -and $loaded.window.PSObject.Properties['width'] -and $null -ne $loaded.window.width) { $cfg.window.width = [double]$loaded.window.width }
+                if ($isCompact -and $loaded.window.PSObject.Properties['height'] -and $null -ne $loaded.window.height) { $cfg.window.height = [double]$loaded.window.height }
             }
             $mlist = New-Object System.Collections.Generic.List[object]
             if ($loaded.PSObject.Properties['models'] -and $loaded.models) {
                 foreach ($m in @($loaded.models)) {
                     if (-not $m -or -not $m.PSObject.Properties['provider'] -or -not $m.PSObject.Properties['modelName']) { continue }
+                    if (-not $script:Providers.Contains([string]$m.provider)) { continue }
                     $temp = 0.35; $maxTok = 4096
                     if ($m.PSObject.Properties['settings'] -and $m.settings) {
                         if ($m.settings.PSObject.Properties['temperature'] -and $null -ne $m.settings.temperature) { $temp = [double]$m.settings.temperature }
                         if ($m.settings.PSObject.Properties['maxOutputTokens'] -and $null -ne $m.settings.maxOutputTokens) { $maxTok = [int]$m.settings.maxOutputTokens }
                     }
                     $mlist.Add([ordered]@{
-                        id              = [string]$m.id
+                        id              = if ($m.PSObject.Properties['id'] -and $m.id) { [string]$m.id } else { "$($m.provider)::$($m.modelName)" }
                         provider        = [string]$m.provider
                         modelName       = [string]$m.modelName
                         displayName     = if ($m.PSObject.Properties['displayName'] -and $m.displayName) { [string]$m.displayName } else { "$([string]$m.provider) · $(Format-ShortModelName ([string]$m.modelName))" }
@@ -419,7 +590,6 @@ function Load-Config {
         if ($loaded.PSObject.Properties['pinned'] -and $null -ne $loaded.pinned) { $cfg.pinned = [bool]$loaded.pinned }
         if ($loaded.PSObject.Properties['barLeft'] -and $null -ne $loaded.barLeft) { $cfg.window.left = [double]$loaded.barLeft }
         if ($loaded.PSObject.Properties['barTop'] -and $null -ne $loaded.barTop) { $cfg.window.top = [double]$loaded.barTop }
-        if ($loaded.PSObject.Properties['boxWidth'] -and $null -ne $loaded.boxWidth) { $cfg.window.width = [math]::Max(660, [double]$loaded.boxWidth) }
         if ($loaded.PSObject.Properties['modeId'] -and $loaded.modeId) {
             $oldMode = [string]$loaded.modeId
             $modeMap = @{ 'auto' = 'auto'; 'kickstart' = 'kickstart'; 'plugin' = 'tool-plugin'; 'brainstorm' = 'brainstorm'; 'bug' = 'bug-report'; 'general' = 'general' }
@@ -521,7 +691,8 @@ $script:CallAiScript = {
         [double]$Temperature,
         [int]$MaxTokens,
         [string]$SystemPrompt,
-        [string]$UserText
+        [string]$UserText,
+        [string]$Task = "Work out the user's underlying goal silently, then rewrite and expand the draft prompt below. Output ONLY the improved prompt text, never your analysis."
     )
 
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -537,7 +708,7 @@ $script:CallAiScript = {
             return 'API key was rejected (unauthorized). Double-check or create a fresh key.'
         }
         if ($statusCode -eq 404) {
-            return 'Model ID not found for this provider. Click Fetch Models to choose an active one.'
+            return 'Model ID not found for this provider. It may have been retired. Open Settings, Models, Edit, then Fetch Models to choose another.'
         }
         if ($statusCode -eq 429) {
             return 'Rate limit reached on this key. Key looks valid — wait briefly and retry.'
@@ -589,6 +760,23 @@ $script:CallAiScript = {
         }
     }
 
+    # Newer models reject the temperature setting, so ask again without it
+    function Post-ChatJson([string]$url, [hashtable]$headers, [hashtable]$payload, [int]$timeoutMs) {
+        try { return Post-JsonUtf8 $url $headers ($payload | ConvertTo-Json -Depth 8 -Compress) $timeoutMs }
+        catch {
+            if ($_.Exception.Message -notmatch 'temperature' -or -not $payload.ContainsKey('temperature')) { throw }
+            $payload.Remove('temperature')
+            return Post-JsonUtf8 $url $headers ($payload | ConvertTo-Json -Depth 8 -Compress) $timeoutMs
+        }
+    }
+
+    # A half-finished answer must not replace the draft
+    function Stop-IfCutOff($Object, [string]$Property) {
+        if ($Object.PSObject.Properties[$Property] -and [string]$Object.$Property -match '^(length|max_tokens)$') {
+            throw 'The answer was cut off. Raise "Longest answer" for this model in Settings, Models, Edit.'
+        }
+    }
+
     function Clean-Output([string]$text) {
         if ([string]::IsNullOrWhiteSpace($text)) { return '' }
         $cleaned = [System.Text.RegularExpressions.Regex]::Replace($text, '(?s)<think>.*?</think>', '').Trim()
@@ -602,7 +790,7 @@ $script:CallAiScript = {
         return $cleaned.Trim()
     }
 
-    $wrappedUser = "Analyze the user's underlying goal first, then rewrite and expand the draft prompt below. Output ONLY the improved prompt text, nothing else.`n`n<draft>`n$UserText`n</draft>"
+    $wrappedUser = "$Task`n`n<draft>`n$UserText`n</draft>"
 
     if ($Provider -eq 'gemini') {
         $safeModel = $Model.Trim() -replace '^models/', ''
@@ -617,6 +805,7 @@ $script:CallAiScript = {
         if (-not $obj.PSObject.Properties['candidates'] -or -not $obj.candidates -or $obj.candidates.Count -eq 0) {
             throw 'Gemini returned no response candidates.'
         }
+        Stop-IfCutOff $obj.candidates[0] 'finishReason'
         $texts = @()
         foreach ($p in $obj.candidates[0].content.parts) {
             if ($p.PSObject.Properties['thought'] -and $p.thought -eq $true) { continue }
@@ -634,14 +823,15 @@ $script:CallAiScript = {
             temperature = $Temperature
             system = $SystemPrompt
             messages = @(@{ role = 'user'; content = $wrappedUser })
-        } | ConvertTo-Json -Depth 8 -Compress
+        }
         $headers = @{
             'x-api-key' = $ApiKey
             'anthropic-version' = '2023-06-01'
             'User-Agent' = 'MasterPrompter/3.0'
         }
-        $raw = Post-JsonUtf8 $url $headers $payload 45000
+        $raw = Post-ChatJson $url $headers $payload 45000
         $obj = $raw | ConvertFrom-Json
+        Stop-IfCutOff $obj 'stop_reason'
         $texts = @()
         foreach ($b in @($obj.content)) {
             if ($b.PSObject.Properties['type'] -and $b.type -eq 'text' -and $b.PSObject.Properties['text']) {
@@ -662,10 +852,11 @@ $script:CallAiScript = {
                 @{ role = 'system'; content = $SystemPrompt },
                 @{ role = 'user'; content = $wrappedUser }
             )
-        } | ConvertTo-Json -Depth 8 -Compress
+        }
         $headers = @{ 'Authorization' = "Bearer $ApiKey"; 'User-Agent' = 'MasterPrompter/3.0' }
-        $raw = Post-JsonUtf8 $url $headers $payload 45000
+        $raw = Post-ChatJson $url $headers $payload 45000
         $obj = $raw | ConvertFrom-Json
+        Stop-IfCutOff $obj 'finish_reason'
         $texts = @()
         foreach ($b in @($obj.message.content)) {
             if ($b.PSObject.Properties['text'] -and $b.text) { $texts += [string]$b.text }
@@ -693,12 +884,15 @@ $script:CallAiScript = {
             )
             temperature = $Temperature
             max_tokens = $MaxTokens
-        } | ConvertTo-Json -Depth 8 -Compress
-        $raw = Post-JsonUtf8 $url $headers $payload 45000
+        }
+        # OpenAI's newer models only accept the newer name of this setting
+        if ($Provider -eq 'openai') { $payload['max_completion_tokens'] = $MaxTokens; $payload.Remove('max_tokens') }
+        $raw = Post-ChatJson $url $headers $payload 45000
         $obj = $raw | ConvertFrom-Json
         if (-not $obj.PSObject.Properties['choices'] -or -not $obj.choices -or $obj.choices.Count -eq 0) {
             throw 'Model returned no choices.'
         }
+        Stop-IfCutOff $obj.choices[0] 'finish_reason'
         $out = Clean-Output ([string]$obj.choices[0].message.content)
         if (-not $out) { throw 'Model returned empty text.' }
         return $out
@@ -717,6 +911,7 @@ $script:CallAiScript = {
         } | ConvertTo-Json -Depth 8 -Compress
         $raw = Post-JsonUtf8 $url @{ 'User-Agent' = 'MasterPrompter/3.0' } $payload 60000
         $obj = $raw | ConvertFrom-Json
+        Stop-IfCutOff $obj 'done_reason'
         $out = Clean-Output ([string]$obj.message.content)
         if (-not $out) { throw 'Ollama returned empty text.' }
         return $out
@@ -811,7 +1006,7 @@ function Detect-LocalIntent {
         }
         if ($t -match 'fix|bug|crash|broken|error|fehler|kaputt|stürzt') { return "$label · bug focus" }
         if ($t -match 'idea|brainstorm|option|idee|überleg') { return "$label · exploring ideas" }
-        if ($t -match 'ui|button|design|color|look|layout|farbe|knopf') { return "$label · UX / visual tweak" }
+        if ($t -match '\bui\b|button|design|color|look|layout|farbe|knopf') { return "$label · UX / visual tweak" }
         return $label
     }
     if (-not $t.Trim()) { return 'Pick a category or start typing' }
@@ -827,8 +1022,70 @@ function Build-SystemPrompt {
     return "$($script:CategoriesData.baseSystemPrompt)`n`nACTIVE CATEGORY ($($Category.name)):`n$($Category.instruction)"
 }
 
+function Build-RephraseSystemPrompt {
+    param([string]$SourceApp = '')
+    $sourceContext = if ($SourceApp) { "`n`nSOURCE APPLICATION CONTEXT: The text comes from the application '$SourceApp'. Use that only to interpret terminology; do not claim access to the application or its other contents." } else { '' }
+    $base = @'
+You are a careful rephrasing assistant.
+
+Rewrite the supplied text more clearly while preserving its original meaning, language, tone, names, figures, constraints, and level of detail. Do not answer or carry out the text's request, add facts, or expand it into a different task.
+
+If the intended meaning or a key reference is too ambiguous to rephrase confidently, do not guess. Output one short clarifying question instead. Otherwise output only the rephrased text. Never include a preamble, explanation, quotes, or code fence.
+'@
+    return ($base + $sourceContext)
+}
+
 # Shared dark modal XAML resource block helper
-$script:SharedDarkStyles = @'
+# Used by the main window and every dialog; T.Muted is the bar's color
+$script:ScrollBarStyle = @'
+        <Style TargetType="ScrollBar">
+            <Setter Property="Width" Value="8"/>
+            <Setter Property="MinWidth" Value="8"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ScrollBar">
+                        <Grid Background="Transparent">
+                            <Track x:Name="PART_Track" IsDirectionReversed="True">
+                                <Track.DecreaseRepeatButton><RepeatButton x:Name="Back" Command="ScrollBar.PageUpCommand" Focusable="False" Opacity="0"/></Track.DecreaseRepeatButton>
+                                <Track.Thumb>
+                                    <Thumb>
+                                        <Thumb.Template>
+                                            <ControlTemplate TargetType="Thumb">
+                                                <Border x:Name="Bar" Background="{DynamicResource T.Muted}" Opacity="0.5" CornerRadius="3" Margin="1"/>
+                                                <ControlTemplate.Triggers>
+                                                    <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bar" Property="Opacity" Value="0.9"/></Trigger>
+                                                </ControlTemplate.Triggers>
+                                            </ControlTemplate>
+                                        </Thumb.Template>
+                                    </Thumb>
+                                </Track.Thumb>
+                                <Track.IncreaseRepeatButton><RepeatButton x:Name="Forward" Command="ScrollBar.PageDownCommand" Focusable="False" Opacity="0"/></Track.IncreaseRepeatButton>
+                            </Track>
+                        </Grid>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="Orientation" Value="Horizontal">
+                                <Setter TargetName="PART_Track" Property="IsDirectionReversed" Value="False"/>
+                                <Setter TargetName="Back" Property="Command" Value="ScrollBar.PageLeftCommand"/>
+                                <Setter TargetName="Forward" Property="Command" Value="ScrollBar.PageRightCommand"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+            <Style.Triggers>
+                <Trigger Property="Orientation" Value="Horizontal">
+                    <Setter Property="Width" Value="Auto"/>
+                    <Setter Property="Height" Value="8"/>
+                    <Setter Property="MinHeight" Value="8"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+'@
+
+$script:SharedDarkStyles = $script:ScrollBarStyle + @'
+        <SolidColorBrush x:Key="T.Muted" Color="#8E939E"/>
+        <!-- The corner where two scroll bars meet -->
+        <SolidColorBrush x:Key="{x:Static SystemColors.ControlBrushKey}" Color="Transparent"/>
         <Style TargetType="TextBlock">
             <Setter Property="Foreground" Value="#D6D9E0"/>
             <Setter Property="FontSize" Value="12.5"/>
@@ -887,7 +1144,9 @@ $script:SharedDarkStyles = @'
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
                         <Border x:Name="Bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
-                                BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="8" Padding="{TemplateBinding Padding}">
+                                BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="8" Padding="{TemplateBinding Padding}"
+                                RenderTransformOrigin="0.5,0.5">
+                            <Border.RenderTransform><ScaleTransform ScaleX="1" ScaleY="1"/></Border.RenderTransform>
                             <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
                         </Border>
                         <ControlTemplate.Triggers>
@@ -1069,10 +1328,10 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Master Prompter"
-        Width="690"
-        Height="285"
-        MinWidth="460"
-        MinHeight="170"
+        Width="460"
+        Height="380"
+        MinWidth="440"
+        MinHeight="330"
         WindowStyle="None"
         AllowsTransparency="True"
         Background="Transparent"
@@ -1081,126 +1340,122 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
         ResizeMode="NoResize"
         FontFamily="Segoe UI">
     <Window.Resources>
-        <Style TargetType="ScrollBar">
-            <Setter Property="Width" Value="6"/>
-            <Setter Property="MinWidth" Value="6"/>
-            <Setter Property="Background" Value="Transparent"/>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="ScrollBar">
-                        <Grid Background="Transparent">
-                            <Track x:Name="PART_Track" IsDirectionReversed="True">
-                                <Track.Thumb>
-                                    <Thumb>
-                                        <Thumb.Template>
-                                            <ControlTemplate TargetType="Thumb">
-                                                <Border Background="#3A3D45" CornerRadius="3" Margin="1,2"/>
-                                            </ControlTemplate>
-                                        </Thumb.Template>
-                                    </Thumb>
-                                </Track.Thumb>
-                            </Track>
-                        </Grid>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
+        <!--ScrollBarStyle-->
+
+        <!-- The Master Prompter logo, same drawing as MasterPrompter.ico -->
+        <DrawingImage x:Key="Logo">
+            <DrawingImage.Drawing>
+                <DrawingGroup>
+                    <GeometryDrawing Brush="#17181C">
+                        <GeometryDrawing.Pen><Pen Brush="#4B5163" Thickness="11"/></GeometryDrawing.Pen>
+                        <GeometryDrawing.Geometry><RectangleGeometry Rect="16,16,225,225" RadiusX="58" RadiusY="58"/></GeometryDrawing.Geometry>
+                    </GeometryDrawing>
+                    <GeometryDrawing Brush="#ECEEF2" Geometry="M128,52 L148,107 L206,128 L148,150 L128,206 L107,150 L52,128 L107,107 Z"/>
+                </DrawingGroup>
+            </DrawingImage.Drawing>
+        </DrawingImage>
+
+        <!-- One look for every button. Colours come from the theme (T.*) or from the button itself. -->
+        <ControlTemplate x:Key="ThemeButton" TargetType="Button">
+            <Border x:Name="Bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="8" RenderTransformOrigin="0.5,0.5">
+                <Border.RenderTransform><ScaleTransform ScaleX="1" ScaleY="1"/></Border.RenderTransform>
+                <Grid>
+                    <Border x:Name="Hover" Background="{DynamicResource T.Text}" CornerRadius="7" Opacity="0"/>
+                    <ContentPresenter Margin="{TemplateBinding Padding}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                </Grid>
+            </Border>
+            <ControlTemplate.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                <Trigger.EnterActions><BeginStoryboard><Storyboard>
+                    <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="0.12" Duration="0:0:0.15"/>
+                </Storyboard></BeginStoryboard></Trigger.EnterActions>
+                <Trigger.ExitActions><BeginStoryboard><Storyboard>
+                    <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.15"/>
+                </Storyboard></BeginStoryboard></Trigger.ExitActions>
+                </Trigger>
+                <Trigger Property="IsPressed" Value="True">
+                <Trigger.EnterActions><BeginStoryboard><Storyboard>
+                    <DoubleAnimation Storyboard.TargetName="Bd" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)" To="0.965" Duration="0:0:0.07"/>
+                    <DoubleAnimation Storyboard.TargetName="Bd" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)" To="0.965" Duration="0:0:0.07"/>
+                </Storyboard></BeginStoryboard></Trigger.EnterActions>
+                <Trigger.ExitActions><BeginStoryboard><Storyboard>
+                    <DoubleAnimation Storyboard.TargetName="Bd" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)" To="1" Duration="0:0:0.12"/>
+                    <DoubleAnimation Storyboard.TargetName="Bd" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)" To="1" Duration="0:0:0.12"/>
+                </Storyboard></BeginStoryboard></Trigger.ExitActions>
+                </Trigger>
+                <Trigger Property="IsKeyboardFocused" Value="True">
+                    <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource T.Accent}"/>
+                    <Setter TargetName="Bd" Property="BorderThickness" Value="1.5"/>
+                </Trigger>
+                <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Bd" Property="Opacity" Value="0.35"/></Trigger>
+            </ControlTemplate.Triggers>
+        </ControlTemplate>
 
         <Style x:Key="GhostIconBtn" TargetType="Button">
+            <Setter Property="Template" Value="{StaticResource ThemeButton}"/>
             <Setter Property="Background" Value="Transparent"/>
-            <Setter Property="Foreground" Value="#8E939E"/>
+            <Setter Property="Foreground" Value="{DynamicResource T.Muted}"/>
             <Setter Property="BorderThickness" Value="0"/>
-            <Setter Property="Cursor" Value="Hand"/>
             <Setter Property="Height" Value="25"/>
             <Setter Property="MinWidth" Value="25"/>
             <Setter Property="Padding" Value="5,0"/>
             <Setter Property="FontSize" Value="11.5"/>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="Button">
-                        <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="6" Padding="{TemplateBinding Padding}">
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="Bd" Property="Background" Value="#2A2C32"/>
-                                <Setter Property="Foreground" Value="#ECEEF2"/>
-                            </Trigger>
-                            <Trigger Property="IsEnabled" Value="False">
-                                <Setter Property="Opacity" Value="0.32"/>
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
+            <Setter Property="Cursor" Value="Hand"/>
         </Style>
 
         <Style x:Key="PillBtn" TargetType="Button">
-            <Setter Property="Background" Value="#25272C"/>
-            <Setter Property="Foreground" Value="#D4D7DF"/>
-            <Setter Property="BorderBrush" Value="#33363E"/>
+            <Setter Property="Template" Value="{StaticResource ThemeButton}"/>
+            <Setter Property="Background" Value="{DynamicResource T.Button}"/>
+            <Setter Property="Foreground" Value="{DynamicResource T.Text}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource T.Border}"/>
             <Setter Property="BorderThickness" Value="1"/>
-            <Setter Property="Cursor" Value="Hand"/>
             <Setter Property="Height" Value="30"/>
             <Setter Property="Padding" Value="9,0"/>
             <Setter Property="FontSize" Value="11.5"/>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="Button">
-                        <Border x:Name="Bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
-                                BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="8" Padding="{TemplateBinding Padding}">
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="Bd" Property="Background" Value="#2E3138"/>
-                                <Setter TargetName="Bd" Property="BorderBrush" Value="#434752"/>
-                                <Setter Property="Foreground" Value="#FFFFFF"/>
-                            </Trigger>
-                            <Trigger Property="IsEnabled" Value="False">
-                                <Setter Property="Opacity" Value="0.35"/>
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
+            <Setter Property="Cursor" Value="Hand"/>
+        </Style>
+
+        <Style x:Key="EdgeTabStyle" TargetType="Button">
+            <Setter Property="Template" Value="{StaticResource ThemeButton}"/>
+            <Setter Property="Background" Value="{DynamicResource T.Main}"/>
+            <Setter Property="Foreground" Value="{DynamicResource T.MainText}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource T.Accent}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Cursor" Value="Hand"/>
+        </Style>
+
+        <Style x:Key="CopyBtnStyle" TargetType="Button">
+            <Setter Property="Template" Value="{StaticResource ThemeButton}"/>
+            <Setter Property="Background" Value="{DynamicResource T.Copy}"/>
+            <Setter Property="Foreground" Value="{DynamicResource T.CopyText}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource T.Main}"/>
+            <Setter Property="BorderThickness" Value="1.5"/>
+            <Setter Property="FontSize" Value="13"/>
+            <Setter Property="FontWeight" Value="Bold"/>
+            <Setter Property="Cursor" Value="Hand"/>
         </Style>
 
         <Style x:Key="SendBtn" TargetType="Button">
-            <Setter Property="Background" Value="#ECEEF2"/>
-            <Setter Property="Foreground" Value="#141518"/>
+            <Setter Property="Template" Value="{StaticResource ThemeButton}"/>
+            <Setter Property="Background" Value="{DynamicResource T.Main}"/>
+            <Setter Property="Foreground" Value="{DynamicResource T.MainText}"/>
             <Setter Property="BorderThickness" Value="0"/>
-            <Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="Height" Value="30"/>
-            <Setter Property="Padding" Value="13,0"/>
-            <Setter Property="FontSize" Value="12.5"/>
+            <Setter Property="Height" Value="38"/>
+            <Setter Property="MinWidth" Value="154"/>
+            <Setter Property="Padding" Value="16,0"/>
+            <Setter Property="FontSize" Value="13"/>
             <Setter Property="FontWeight" Value="SemiBold"/>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="Button">
-                        <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="9" Padding="{TemplateBinding Padding}">
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="#FFFFFF"/></Trigger>
-                            <Trigger Property="IsPressed" Value="True"><Setter TargetName="Bd" Property="Background" Value="#CFD3DC"/></Trigger>
-                            <Trigger Property="IsEnabled" Value="False">
-                                <Setter TargetName="Bd" Property="Background" Value="#32353D"/>
-                                <Setter Property="Foreground" Value="#9CA1AE"/>
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
+            <Setter Property="Cursor" Value="Hand"/>
         </Style>
 
         <Style x:Key="PickerCombo" TargetType="ComboBox">
-            <Setter Property="Foreground" Value="#D6D9E0"/>
-            <Setter Property="Background" Value="#25272C"/>
-            <Setter Property="BorderBrush" Value="#33363E"/>
+            <Setter Property="Foreground" Value="{DynamicResource T.Text}"/>
+            <Setter Property="Background" Value="{DynamicResource T.Button}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource T.Border}"/>
             <Setter Property="BorderThickness" Value="1"/>
-            <Setter Property="Height" Value="30"/>
-            <Setter Property="FontSize" Value="11.5"/>
+            <Setter Property="Height" Value="36"/>
+            <Setter Property="FontSize" Value="12"/>
             <Setter Property="Cursor" Value="Hand"/>
             <Setter Property="Template">
                 <Setter.Value>
@@ -1209,22 +1464,22 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
                             <ToggleButton Focusable="False" IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}" ClickMode="Press">
                                 <ToggleButton.Template>
                                     <ControlTemplate TargetType="ToggleButton">
-                                        <Border x:Name="Bd" Background="#25272C" BorderBrush="#33363E" BorderThickness="1" CornerRadius="8" Padding="9,0,22,0">
-                                            <TextBlock Text="▾" Foreground="#888D99" FontSize="10" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,-14,0"/>
+                                        <Border Background="{Binding Background, RelativeSource={RelativeSource AncestorType=ComboBox}}" BorderBrush="{Binding BorderBrush, RelativeSource={RelativeSource AncestorType=ComboBox}}" BorderThickness="1" CornerRadius="10">
+                                            <Grid>
+                                                <Border x:Name="Hover" Background="{DynamicResource T.Text}" CornerRadius="9" Opacity="0"/>
+                                                <TextBlock Text="▾" Foreground="{DynamicResource T.Muted}" FontSize="10" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                                            </Grid>
                                         </Border>
                                         <ControlTemplate.Triggers>
-                                            <Trigger Property="IsMouseOver" Value="True">
-                                                <Setter TargetName="Bd" Property="Background" Value="#2D3036"/>
-                                                <Setter TargetName="Bd" Property="BorderBrush" Value="#434752"/>
-                                            </Trigger>
+                                            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Hover" Property="Opacity" Value="0.1"/></Trigger>
                                         </ControlTemplate.Triggers>
                                     </ControlTemplate>
                                 </ToggleButton.Template>
                             </ToggleButton>
                             <ContentPresenter IsHitTestVisible="False" Content="{TemplateBinding SelectionBoxItem}"
-                                              Margin="9,0,22,0" VerticalAlignment="Center" HorizontalAlignment="Left"/>
+                                              Margin="11,0,24,0" VerticalAlignment="Center" HorizontalAlignment="Left"/>
                             <Popup IsOpen="{TemplateBinding IsDropDownOpen}" Placement="Top" AllowsTransparency="True" Focusable="False" PopupAnimation="Fade">
-                                <Border Background="#1B1C20" BorderBrush="#343740" BorderThickness="1" CornerRadius="10" Margin="0,0,0,6" Padding="4" MinWidth="185">
+                                <Border Background="{DynamicResource T.Panel}" BorderBrush="{DynamicResource T.Border}" BorderThickness="1" CornerRadius="12" Margin="0,0,0,6" Padding="5" MinWidth="185">
                                     <Border.Effect>
                                         <DropShadowEffect BlurRadius="16" ShadowDepth="3" Opacity="0.5" Color="#000000"/>
                                     </Border.Effect>
@@ -1240,7 +1495,7 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
             <Setter Property="ItemContainerStyle">
                 <Setter.Value>
                     <Style TargetType="ComboBoxItem">
-                        <Setter Property="Foreground" Value="#DFE2E8"/>
+                        <Setter Property="Foreground" Value="{DynamicResource T.Text}"/>
                         <Setter Property="Background" Value="Transparent"/>
                         <Setter Property="Padding" Value="9,6"/>
                         <Setter Property="FontSize" Value="12"/>
@@ -1252,8 +1507,8 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
                                         <ContentPresenter/>
                                     </Border>
                                     <ControlTemplate.Triggers>
-                                        <Trigger Property="IsHighlighted" Value="True"><Setter TargetName="ItemBd" Property="Background" Value="#2C2F36"/></Trigger>
-                                        <Trigger Property="IsSelected" Value="True"><Setter TargetName="ItemBd" Property="Background" Value="#363A43"/><Setter Property="Foreground" Value="#FFFFFF"/></Trigger>
+                                        <Trigger Property="IsHighlighted" Value="True"><Setter TargetName="ItemBd" Property="Background" Value="{DynamicResource T.Border}"/></Trigger>
+                                        <Trigger Property="IsSelected" Value="True"><Setter TargetName="ItemBd" Property="Background" Value="{DynamicResource T.Main}"/><Setter Property="Foreground" Value="{DynamicResource T.MainText}"/></Trigger>
                                     </ControlTemplate.Triggers>
                                 </ControlTemplate>
                             </Setter.Value>
@@ -1263,101 +1518,202 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
             </Setter>
         </Style>
 
-        <Style x:Key="ChipBtn" TargetType="Button">
-            <Setter Property="Background" Value="#23252B"/>
-            <Setter Property="Foreground" Value="#BFC4D0"/>
-            <Setter Property="BorderBrush" Value="#30333B"/>
-            <Setter Property="BorderThickness" Value="1"/>
-            <Setter Property="Padding" Value="8,3"/>
-            <Setter Property="Margin" Value="0,3,5,0"/>
-            <Setter Property="FontSize" Value="11"/>
-            <Setter Property="Cursor" Value="Hand"/>
+        <!-- Menus, styled like the drop-down lists -->
+        <Style TargetType="ContextMenu">
+            <Setter Property="Foreground" Value="{DynamicResource T.Text}"/>
+            <Setter Property="FontFamily" Value="Segoe UI"/>
+            <Setter Property="FontSize" Value="12"/>
             <Setter Property="Template">
                 <Setter.Value>
-                    <ControlTemplate TargetType="Button">
-                        <Border x:Name="Bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
-                                BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="6" Padding="{TemplateBinding Padding}">
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    <ControlTemplate TargetType="ContextMenu">
+                        <Border Background="{DynamicResource T.Panel}" BorderBrush="{DynamicResource T.Border}" BorderThickness="1" CornerRadius="12" Padding="5">
+                            <ScrollViewer VerticalScrollBarVisibility="Auto">
+                                <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Cycle"/>
+                            </ScrollViewer>
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style TargetType="MenuItem">
+            <Setter Property="Foreground" Value="{DynamicResource T.Text}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="MenuItem">
+                        <Border x:Name="ItemBd" Background="Transparent" CornerRadius="6" Padding="6,6,9,6">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="20"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock x:Name="Check" Text="✓" Foreground="{DynamicResource T.Accent}" FontWeight="Bold" VerticalAlignment="Center" Visibility="Hidden"/>
+                                <ContentPresenter Grid.Column="1" ContentSource="Header" VerticalAlignment="Center"/>
+                                <TextBlock x:Name="Arrow" Grid.Column="2" Text="›" Foreground="{DynamicResource T.Muted}" Margin="16,0,0,0" VerticalAlignment="Center" Visibility="Collapsed"/>
+                                <Popup x:Name="PART_Popup" Placement="Right" HorizontalOffset="10" VerticalOffset="-12" AllowsTransparency="True" Focusable="False"
+                                       IsOpen="{Binding IsSubmenuOpen, RelativeSource={RelativeSource TemplatedParent}}">
+                                    <Border Background="{DynamicResource T.Panel}" BorderBrush="{DynamicResource T.Border}" BorderThickness="1" CornerRadius="12" Padding="5">
+                                        <ScrollViewer VerticalScrollBarVisibility="Auto">
+                                            <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Cycle"/>
+                                        </ScrollViewer>
+                                    </Border>
+                                </Popup>
+                            </Grid>
                         </Border>
                         <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="Bd" Property="Background" Value="#2D3038"/>
-                                <Setter Property="Foreground" Value="#FFFFFF"/>
-                            </Trigger>
+                            <Trigger Property="IsHighlighted" Value="True"><Setter TargetName="ItemBd" Property="Background" Value="{DynamicResource T.Border}"/></Trigger>
+                            <Trigger Property="IsChecked" Value="True"><Setter TargetName="Check" Property="Visibility" Value="Visible"/></Trigger>
+                            <Trigger Property="HasItems" Value="True"><Setter TargetName="Arrow" Property="Visibility" Value="Visible"/></Trigger>
+                            <Trigger Property="IsEnabled" Value="False"><Setter Property="Foreground" Value="{DynamicResource T.Muted}"/></Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
                 </Setter.Value>
             </Setter>
         </Style>
+        <Style x:Key="{x:Static MenuItem.SeparatorStyleKey}" TargetType="Separator">
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Separator"><Border Height="1" Margin="8,5" Background="{DynamicResource T.Border}"/></ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="ChipBtn" TargetType="Button">
+            <Setter Property="Template" Value="{StaticResource ThemeButton}"/>
+            <Setter Property="Background" Value="{DynamicResource T.Button}"/>
+            <Setter Property="Foreground" Value="{DynamicResource T.Text}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource T.Border}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="8,3"/>
+            <Setter Property="Margin" Value="0,3,5,0"/>
+            <Setter Property="FontSize" Value="11"/>
+            <Setter Property="Cursor" Value="Hand"/>
+        </Style>
     </Window.Resources>
 
-    <Grid Margin="10">
-        <Border x:Name="CardBorder" Background="#F51C1D21" BorderBrush="#32353D" BorderThickness="1" CornerRadius="16">
+    <Grid ClipToBounds="True">
+    <DockPanel x:Name="EdgePanel" Visibility="Collapsed">
+        <Button x:Name="TabPinBtn" DockPanel.Dock="Bottom" Style="{StaticResource GhostIconBtn}" Background="{DynamicResource T.Window}" Height="24" Margin="0,2,0,0" Padding="0">
+            <TextBlock Text="Pin" FontSize="11" FontWeight="SemiBold"/>
+        </Button>
+        <Button x:Name="EdgeTab" Style="{StaticResource EdgeTabStyle}" AutomationProperties.Name="Show Master Prompter">
+            <StackPanel>
+                <TextBlock x:Name="EdgeTabArrow" Text="‹" FontSize="22" FontWeight="Bold" HorizontalAlignment="Center" Margin="0,-6,0,4"/>
+                <Image Source="{StaticResource Logo}" Width="22" Height="22"/>
+            </StackPanel>
+        </Button>
+    </DockPanel>
+    <Grid x:Name="MainPanel" Margin="12">
+        <Grid.RenderTransform><TranslateTransform x:Name="MainPanelSlide"/></Grid.RenderTransform>
+        <Border x:Name="CardBorder" Background="{DynamicResource T.Window}" BorderBrush="{DynamicResource T.Border}" BorderThickness="1" CornerRadius="14">
             <Border.Effect>
-                <DropShadowEffect BlurRadius="22" ShadowDepth="4" Opacity="0.48" Color="#000000"/>
+                <DropShadowEffect BlurRadius="30" ShadowDepth="6" Opacity="0.58" Color="#000000"/>
             </Border.Effect>
 
             <Grid>
                 <Grid.RowDefinitions>
-                    <RowDefinition Height="32"/>
+                    <RowDefinition Height="40"/>
                     <RowDefinition Height="*"/>
                     <RowDefinition Height="Auto"/>
                     <RowDefinition Height="Auto"/>
-                    <RowDefinition Height="46"/>
                 </Grid.RowDefinitions>
 
                 <!-- Header / Drag Strip -->
-                <Grid x:Name="HeaderBar" Grid.Row="0" Background="Transparent" Cursor="SizeAll">
+                <Grid x:Name="HeaderBar" Grid.Row="0" Background="Transparent" Cursor="SizeAll" Margin="4,2,4,0">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*"/>
                         <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
 
-                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="14,0,0,0">
-                        <Border x:Name="StatusDot" Width="6" Height="6" CornerRadius="3" Background="#4ADE80" Margin="0,0,7,0" VerticalAlignment="Center"/>
-                        <TextBlock Text="Master Prompter" Foreground="#C8CCD6" FontSize="11.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
-                        <TextBlock x:Name="StatusHint" Text="" Foreground="#8E939E" FontSize="11" Margin="8,0,0,0" VerticalAlignment="Center"
-                                   TextTrimming="CharacterEllipsis" MaxWidth="360"/>
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="8,0,0,0">
+                        <Image Source="{StaticResource Logo}" Width="24" Height="24" VerticalAlignment="Center"/>
+                        <TextBlock x:Name="TitleText" Text="Master Prompter" Foreground="{DynamicResource T.Text}" FontSize="12.5" FontWeight="SemiBold" VerticalAlignment="Center" Margin="8,0,0,0"/>
                     </StackPanel>
 
-                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,8,0">
-                        <Button x:Name="AssistToggleBtn" Style="{StaticResource GhostIconBtn}" Margin="0,0,2,0" ToolTip="Toggle Intent &amp; Suggestions panel">
-                            <TextBlock x:Name="AssistToggleLabel" Text="Assist" FontSize="10.5"/>
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,4,0">
+                        <Button x:Name="AssistToggleBtn" Style="{StaticResource GhostIconBtn}" Height="26" ToolTip="Show or hide suggestions for your prompt">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="✦" Foreground="{DynamicResource T.Accent}" FontSize="11" Margin="0,0,5,0"/>
+                                <TextBlock x:Name="AssistToggleLabel" Text="Assist" FontSize="11"/>
+                            </StackPanel>
                         </Button>
-                        <Button x:Name="SnowToggleBtn" Style="{StaticResource GhostIconBtn}" Margin="0,0,2,0"
+                        <Button x:Name="SnowToggleBtn" Style="{StaticResource GhostIconBtn}" Height="26"
                                 Focusable="True"
                                 AutomationProperties.Name="Toggle Snow"
                                 AutomationProperties.HelpText="Toggle falling snow overlay on the Master Prompter window"
-                                ToolTip="Toggle Snow (❄)">
+                                ToolTip="Snow effect on or off">
                             <TextBlock x:Name="SnowToggleLabel" Text="❄" FontSize="12"/>
                         </Button>
-                        <Button x:Name="PinBtn" Style="{StaticResource GhostIconBtn}" Margin="0,0,2,0" ToolTip="Toggle always on top">
-                            <TextBlock x:Name="PinLabel" Text="Pinned" FontSize="10.5"/>
+                        <Button x:Name="PinBtn" Style="{StaticResource GhostIconBtn}" Height="26">
+                            <TextBlock Text="Pin" FontSize="11" FontWeight="SemiBold"/>
                         </Button>
-                        <Button x:Name="ManageModelsBtn" Style="{StaticResource GhostIconBtn}" Margin="0,0,1,0" ToolTip="Manage saved models &amp; settings">
+                        <Button x:Name="ManageModelsBtn" Style="{StaticResource GhostIconBtn}" Height="26" AutomationProperties.Name="Settings" ToolTip="Settings">
                             <TextBlock Text="⚙" FontSize="12.5"/>
                         </Button>
-                        <Button x:Name="HideBtn" Style="{StaticResource GhostIconBtn}" Margin="0,0,1,0" ToolTip="Minimize to taskbar">
+                        <Button x:Name="SideHideBtn" Style="{StaticResource GhostIconBtn}" Height="26" Background="{DynamicResource T.Copy}" Foreground="{DynamicResource T.CopyText}" Margin="3,0"
+                                AutomationProperties.Name="Hide to the side of the screen" ToolTip="Slide to the side of the screen">
+                            <TextBlock x:Name="SideHideLabel" Text="Hide ›" FontSize="11" FontWeight="SemiBold"/>
+                        </Button>
+                        <Button x:Name="HideBtn" Style="{StaticResource GhostIconBtn}" Height="26" ToolTip="Minimize to taskbar">
                             <TextBlock Text="–" FontSize="14" Margin="0,-2,0,0"/>
                         </Button>
-                        <Button x:Name="CloseBtn" Style="{StaticResource GhostIconBtn}" ToolTip="Exit Master Prompter">
+                        <Button x:Name="CloseBtn" Style="{StaticResource GhostIconBtn}" Height="26" ToolTip="Exit Master Prompter">
                             <TextBlock Text="×" FontSize="15" Margin="0,-1,0,0"/>
                         </Button>
                     </StackPanel>
                 </Grid>
 
                 <!-- Prompt Composer Box -->
-                <Grid Grid.Row="1" Margin="14,2,14,6">
-                    <TextBlock x:Name="PlaceholderText"
-                               Text="Type your rough prompt here... Pick a category below, then click Master Prompter (or Ctrl+Enter). Nothing gets sent."
-                               Foreground="#646974" FontSize="13.5" TextWrapping="Wrap" IsHitTestVisible="False" Margin="3,4,8,0"/>
-                    <TextBox x:Name="PromptBox" Background="Transparent" Foreground="#ECEEF2" CaretBrush="#ECEEF2"
-                             SelectionBrush="#4B5563" BorderThickness="0" FontSize="13.5" AcceptsReturn="True"
-                             TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" Padding="1,2,4,2"/>
-                </Grid>
+                <Border x:Name="PromptFrame" Grid.Row="1" Margin="10,0,10,8" Background="{DynamicResource T.Panel}" BorderBrush="{DynamicResource T.Border}" BorderThickness="1" CornerRadius="10" Padding="10,6,6,6">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="24"/>
+                            <RowDefinition Height="*"/>
+                        </Grid.RowDefinitions>
+                        <Grid Grid.Row="0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <DockPanel VerticalAlignment="Center">
+                                <Border x:Name="StatusDot" Width="7" Height="7" CornerRadius="4" Background="{DynamicResource T.Good}" Margin="0,0,7,0" VerticalAlignment="Center"/>
+                                <TextBlock x:Name="StatusHint" Text="" Foreground="{DynamicResource T.Muted}" FontSize="11" VerticalAlignment="Center"
+                                           Margin="0,0,8,0" TextTrimming="CharacterEllipsis"/>
+                            </DockPanel>
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                <Button x:Name="UndoBtn" Style="{StaticResource PillBtn}" Width="26" Height="22" IsEnabled="False" Margin="0,0,4,0" Padding="0" ToolTip="Undo">
+                                <TextBlock Text="↩" FontSize="11"/>
+                            </Button>
+                                <Button x:Name="RedoBtn" Style="{StaticResource PillBtn}" Width="26" Height="22" IsEnabled="False" Margin="0,0,4,0" Padding="0" ToolTip="Redo">
+                                <TextBlock Text="↪" FontSize="11"/>
+                            </Button>
+                                <Button x:Name="ClearBtn" Style="{StaticResource PillBtn}" Height="22" Padding="8,0"
+                                        Foreground="{DynamicResource T.Bad}" AutomationProperties.Name="Clear this draft text"
+                                        ToolTip="Clear the text. Undo brings it back.">
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBlock Text="⌫" FontSize="11" Margin="0,0,4,0"/>
+                                        <TextBlock Text="Clear" FontSize="10"/>
+                                    </StackPanel>
+                                </Button>
+                            </StackPanel>
+                        </Grid>
+                        <Grid Grid.Row="1" Margin="0,4,0,0">
+                            <TextBlock x:Name="PlaceholderText"
+                                       Text="Write a rough prompt. Add details, constraints, or the outcome you want."
+                                       Foreground="{DynamicResource T.Muted}" FontSize="13" TextWrapping="Wrap" IsHitTestVisible="False" Margin="2,2,10,0"/>
+                            <TextBox x:Name="PromptBox" Background="Transparent" Foreground="{DynamicResource T.Text}" CaretBrush="{DynamicResource T.Accent}"
+                                     SelectionBrush="{DynamicResource T.Main}" BorderThickness="0" FontSize="13" AcceptsReturn="True"
+                                     TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" Padding="1,2,4,2"/>
+                        </Grid>
+                    </Grid>
+                </Border>
+
+                <!-- Green pulse when a result is ready; an overlay, so nothing moves -->
+                <Border x:Name="DoneGlow" Grid.Row="1" Margin="10,0,10,8" BorderBrush="{DynamicResource T.Good}" BorderThickness="2" CornerRadius="10"
+                        Opacity="0" IsHitTestVisible="False"/>
 
                 <!-- Intent & Suggestion Panel -->
-                <Border x:Name="AssistPanel" Grid.Row="2" Background="#17181C" BorderBrush="#282A30" BorderThickness="0,1,0,0" Padding="12,7,10,8">
+                <Border x:Name="AssistPanel" Grid.Row="2" Margin="10,0,10,8" Background="{DynamicResource T.Panel}" BorderBrush="{DynamicResource T.Border}" BorderThickness="1" CornerRadius="10" Padding="8,4,4,4">
                     <Grid>
                         <Grid.RowDefinitions>
                             <RowDefinition Height="Auto"/>
@@ -1368,77 +1724,116 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
-                            <TextBlock x:Name="IntentLabel" Grid.Column="0" Text="Intent: Ready" Foreground="#9EA4B2" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                            <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock Text="✦  ASSIST" Foreground="{DynamicResource T.Accent}" FontSize="9.5" FontWeight="Bold" VerticalAlignment="Center" Margin="0,0,9,0"/>
+                                <TextBlock x:Name="IntentLabel" Text="Ready when you are" Foreground="{DynamicResource T.Text}" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                            </StackPanel>
                             <StackPanel Grid.Column="1" Orientation="Horizontal">
-                                <Button x:Name="ReanalyzeBtn" Style="{StaticResource GhostIconBtn}" Height="20" MinWidth="20" Padding="4,0" ToolTip="Re-analyze intent from draft">
+                                <Button x:Name="ReanalyzeBtn" Style="{StaticResource GhostIconBtn}" Height="24" MinWidth="24" Padding="4,0" ToolTip="Re-analyze intent from draft">
                                     <TextBlock Text="↻" FontSize="11.5"/>
                                 </Button>
-                                <Button x:Name="DismissAssistBtn" Style="{StaticResource GhostIconBtn}" Height="20" MinWidth="20" Padding="4,0" ToolTip="Hide suggestion panel">
+                                <Button x:Name="DismissAssistBtn" Style="{StaticResource GhostIconBtn}" Height="24" MinWidth="24" Padding="4,0" ToolTip="Hide suggestion panel">
                                     <TextBlock Text="×" FontSize="12"/>
                                 </Button>
                             </StackPanel>
                         </Grid>
-                        <WrapPanel x:Name="SuggestionChips" Grid.Row="1" Margin="0,2,0,0"/>
+                        <ScrollViewer Grid.Row="1" MaxHeight="54" Margin="0,3,0,0" VerticalScrollBarVisibility="Auto">
+                            <WrapPanel x:Name="SuggestionChips"/>
+                        </ScrollViewer>
                     </Grid>
                 </Border>
 
-                <!-- Subtle divider -->
-                <Border Grid.Row="3" Height="1" Background="#282A30" Margin="12,0"/>
-
-                <!-- Bottom Toolbar -->
-                <Grid Grid.Row="4" Margin="10,0,10,0">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*"/>
-                        <ColumnDefinition Width="Auto"/>
-                    </Grid.ColumnDefinitions>
-
-                    <!-- Left: Category Picker + Connected Active Model Picker + New Model -->
-                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                        <ComboBox x:Name="CategoryCombo" Style="{StaticResource PickerCombo}" MinWidth="104" MaxWidth="136" Margin="0,0,6,0"
-                                  ToolTip="Starter &amp; custom categories (+ Create New...)"/>
-                        <ComboBox x:Name="ModelCombo" Style="{StaticResource PickerCombo}" MinWidth="148" MaxWidth="220" Margin="0,0,5,0"
-                                  ToolTip="Active connected model (no re-entering keys)"/>
-                        <Button x:Name="NewModelBtn" Style="{StaticResource PillBtn}" Padding="8,0" ToolTip="Connect a new provider + model">
+                <!-- Bottom controls -->
+                <StackPanel Grid.Row="3" Margin="10,0,10,10">
+                    <Grid Margin="0,0,0,6">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="2*"/>
+                            <ColumnDefinition Width="3*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <ComboBox x:Name="CategoryCombo" Style="{StaticResource PickerCombo}" Height="28" Margin="0,0,6,0"
+                                  ToolTip="What kind of prompt you are writing"/>
+                        <ComboBox x:Name="ModelCombo" Grid.Column="1" Style="{StaticResource PickerCombo}" Height="28" Margin="0,0,6,0"
+                                  ToolTip="The AI model that rewrites your text"/>
+                        <Button x:Name="NewModelBtn" Grid.Column="2" Style="{StaticResource PillBtn}" Height="28" ToolTip="Add another AI model">
                             <TextBlock x:Name="NewModelLabel" Text="+ Model"/>
                         </Button>
-                    </StackPanel>
+                    </Grid>
 
-                    <!-- Right: Undo + Copy + Master Prompter / MP -->
-                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                        <Button x:Name="UndoBtn" Style="{StaticResource PillBtn}" IsEnabled="False" Margin="6,0,5,0" Padding="8,0" ToolTip="Undo back to previous draft">
-                            <TextBlock Text="↩" FontSize="13"/>
+                    <!-- Rewrite the draft above -->
+                    <Grid Margin="0,0,0,6">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="2*"/>
+                            <ColumnDefinition Width="3*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <Button x:Name="RephraseBtn" Style="{StaticResource PillBtn}" Grid.Column="0" Height="32" Margin="0,0,6,0" Padding="6,0"
+                                AutomationProperties.Name="Rephrase current prompt" ToolTip="Says the same thing more clearly">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="↻" Foreground="{DynamicResource T.Accent}" FontSize="13" Margin="0,0,5,0"/>
+                                <TextBlock Text="Rephrase"/>
+                            </StackPanel>
                         </Button>
-                        <Button x:Name="CopyBtn" Style="{StaticResource PillBtn}" Margin="0,0,6,0" ToolTip="Copy prompt to clipboard">
-                            <TextBlock x:Name="CopyLabel" Text="Copy"/>
-                        </Button>
-                        <Button x:Name="EnhanceBtn" Style="{StaticResource SendBtn}" ToolTip="Analyze intent &amp; rewrite inside this box — nothing gets sent (Ctrl+Enter)">
+                        <Button x:Name="EnhanceBtn" Grid.Column="1" Style="{StaticResource SendBtn}" Height="32" MinWidth="0" Margin="0,0,6,0" Padding="6,0" ToolTip="Turns your draft into a detailed prompt (Ctrl+Enter)">
                             <StackPanel Orientation="Horizontal">
                                 <TextBlock x:Name="EnhanceLabel" Text="Master Prompter"/>
                                 <TextBlock x:Name="EnhanceArrow" Text=" ↵" Opacity="0.65" FontWeight="Normal"/>
+                                <ProgressBar x:Name="ProcessingProgress" Width="28" Height="4" Margin="8,0,0,0" IsIndeterminate="True"
+                                             Visibility="Collapsed" Foreground="{DynamicResource T.MainText}" Background="#4C5B9B"/>
                             </StackPanel>
                         </Button>
-                    </StackPanel>
-                </Grid>
+                        <Button x:Name="CopyBtn" Style="{StaticResource CopyBtnStyle}" Grid.Column="2" Height="32" MinWidth="76" Padding="8,0" ToolTip="Copy the text above">
+                            <TextBlock x:Name="CopyLabel" Text="Copy"/>
+                        </Button>
+                    </Grid>
+
+                    <!-- Rewrite text from the app used last -->
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="3*"/>
+                            <ColumnDefinition Width="4*"/>
+                            <ColumnDefinition Width="5*"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock x:Name="OtherAppLabel" Foreground="{DynamicResource T.Good}" FontSize="9.5" FontWeight="SemiBold" VerticalAlignment="Center" Margin="2,0,8,0">FROM<LineBreak/>OTHER APP</TextBlock>
+                        <Button x:Name="ExternalRephraseBtn" Style="{StaticResource PillBtn}" Grid.Column="1" Height="28" Margin="0,0,6,0"
+                                AutomationProperties.Name="Rephrase text from other app" ToolTip="Rephrases the text in the app you used last. No copying needed.">
+                            <TextBlock Text="Rephrase"/>
+                        </Button>
+                        <Button x:Name="ExternalEnhanceBtn" Style="{StaticResource PillBtn}" Grid.Column="2" Height="28" Margin="0,0,6,0"
+                                AutomationProperties.Name="Master Prompt text from other app" ToolTip="Runs Master Prompter on the text in the app you used last. No copying needed.">
+                            <TextBlock Text="Master Prompt"/>
+                        </Button>
+                        <Button x:Name="PutBackBtn" Style="{StaticResource PillBtn}" Grid.Column="3" Height="28" IsEnabled="False"
+                                ToolTipService.ShowOnDisabled="True" ToolTip="First use Rephrase or Master Prompt on text from another app.">
+                            <TextBlock Text="Copy Back to App"/>
+                        </Button>
+                    </Grid>
+                </StackPanel>
 
                 <!-- Corner Resize Thumb -->
-                <Thumb x:Name="ResizeThumb" Grid.Row="4" Width="14" Height="14" HorizontalAlignment="Right" VerticalAlignment="Bottom" Cursor="SizeNWSE" Margin="0,0,3,3">
+                <Thumb x:Name="ResizeThumb" Grid.Row="3" Width="14" Height="14" HorizontalAlignment="Right" VerticalAlignment="Bottom" Cursor="SizeNWSE" Margin="0,0,3,3">
                     <Thumb.Template>
                         <ControlTemplate TargetType="Thumb">
                             <Border Background="Transparent">
-                                <TextBlock Text="◢" FontSize="9" Foreground="#4B4F59" HorizontalAlignment="Right" VerticalAlignment="Bottom"/>
+                                <TextBlock Text="◢" FontSize="9" Foreground="{DynamicResource T.Muted}" HorizontalAlignment="Right" VerticalAlignment="Bottom"/>
                             </Border>
                         </ControlTemplate>
                     </Thumb.Template>
                 </Thumb>
                 <!-- Click-through Snow Overlay Canvas (clipped to CardBorder rounded corners) -->
-                <Canvas x:Name="SnowCanvas" Grid.Row="0" Grid.RowSpan="5"
+                <Canvas x:Name="SnowCanvas" Grid.Row="0" Grid.RowSpan="4"
                         IsHitTestVisible="False" ClipToBounds="True"
                         Visibility="Collapsed" Panel.ZIndex="10"/>
             </Grid>
         </Border>
     </Grid>
+    <!-- Shows which part a click would choose while picking a colour -->
+    <Border x:Name="PickOutline" BorderBrush="#FFD54A" BorderThickness="2" CornerRadius="6" Visibility="Collapsed"
+            HorizontalAlignment="Left" VerticalAlignment="Top" IsHitTestVisible="False" Panel.ZIndex="20"/>
+    </Grid>
 </Window>
-'@
+'@.Replace('<!--ScrollBarStyle-->', $script:ScrollBarStyle)
 
 $reader = New-Object System.Xml.XmlNodeReader($mainXaml)
 $script:Window = [Windows.Markup.XamlReader]::Load($reader)
@@ -1462,7 +1857,6 @@ $script:AssistToggleLabel = $script:Window.FindName('AssistToggleLabel')
 $script:SnowToggleBtn = $script:Window.FindName('SnowToggleBtn')
 $script:SnowCanvas = $script:Window.FindName('SnowCanvas')
 $script:PinBtn = $script:Window.FindName('PinBtn')
-$script:PinLabel = $script:Window.FindName('PinLabel')
 $script:ManageModelsBtn = $script:Window.FindName('ManageModelsBtn')
 $script:HideBtn = $script:Window.FindName('HideBtn')
 $script:CloseBtn = $script:Window.FindName('CloseBtn')
@@ -1477,22 +1871,123 @@ $script:CategoryCombo = $script:Window.FindName('CategoryCombo')
 $script:ModelCombo = $script:Window.FindName('ModelCombo')
 $script:NewModelBtn = $script:Window.FindName('NewModelBtn')
 $script:UndoBtn = $script:Window.FindName('UndoBtn')
+$script:RedoBtn = $script:Window.FindName('RedoBtn')
 $script:CopyBtn = $script:Window.FindName('CopyBtn')
+$script:MainPanel = $script:Window.FindName('MainPanel')
+$script:MainPanelSlide = $script:Window.FindName('MainPanelSlide')
+$script:EdgePanel = $script:Window.FindName('EdgePanel')
+$script:PickOutline = $script:Window.FindName('PickOutline')
+$script:EdgeTab = $script:Window.FindName('EdgeTab')
+$script:TabPinBtn = $script:Window.FindName('TabPinBtn')
+$script:EdgeTabArrow = $script:Window.FindName('EdgeTabArrow')
+$script:SideHideBtn = $script:Window.FindName('SideHideBtn')
+$script:SideHideLabel = $script:Window.FindName('SideHideLabel')
+$script:ClearBtn = $script:Window.FindName('ClearBtn')
+$script:RephraseBtn = $script:Window.FindName('RephraseBtn')
+$script:ExternalRephraseBtn = $script:Window.FindName('ExternalRephraseBtn')
+$script:ExternalEnhanceBtn = $script:Window.FindName('ExternalEnhanceBtn')
+$script:PutBackBtn = $script:Window.FindName('PutBackBtn')
+$script:DoneGlow = $script:Window.FindName('DoneGlow')
 $script:CopyLabel = $script:Window.FindName('CopyLabel')
 $script:EnhanceBtn = $script:Window.FindName('EnhanceBtn')
 $script:EnhanceLabel = $script:Window.FindName('EnhanceLabel')
 $script:EnhanceArrow = $script:Window.FindName('EnhanceArrow')
+$script:ProcessingProgress = $script:Window.FindName('ProcessingProgress')
 $script:ResizeThumb = $script:Window.FindName('ResizeThumb')
+
+# Every part of the window that can be coloured. The values are its normal theme colours; '' keeps the look of its button style.
+$button = { @{ Background = ''; Text = ''; Border = '' } }
+$script:Parts = [ordered]@{
+    CardBorder          = @{ Label = 'Window'; Colors = @{ Background = 'Window'; Border = 'Border' } }
+    TitleText           = @{ Label = 'Title'; Colors = @{ Text = 'Text' } }
+    PromptFrame         = @{ Label = 'Text area'; Colors = @{ Background = 'Panel'; Border = 'Border' } }
+    PromptBox           = @{ Label = 'Your text'; Colors = @{ Text = 'Text' } }
+    AssistPanel         = @{ Label = 'Assist panel'; Colors = @{ Background = 'Panel'; Border = 'Border' } }
+    AssistToggleBtn     = @{ Label = 'Assist button'; Colors = @{ Background = ''; Text = 'Muted' } }
+    SnowToggleBtn       = @{ Label = 'Snow button'; Colors = @{ Background = ''; Text = 'Muted' } }
+    PinBtn              = @{ Label = 'Pin button'; Colors = @{ Background = ''; Text = 'Good' } }
+    ManageModelsBtn     = @{ Label = 'Settings button'; Colors = @{ Background = ''; Text = '' } }
+    SideHideBtn         = @{ Label = 'Hide button'; Colors = @{ Background = 'Copy'; Text = 'CopyText' } }
+    HideBtn             = @{ Label = 'Minimize button'; Colors = @{ Background = ''; Text = '' } }
+    CloseBtn            = @{ Label = 'Close button'; Colors = @{ Background = ''; Text = '' } }
+    UndoBtn             = @{ Label = 'Undo button'; Colors = & $button }
+    RedoBtn             = @{ Label = 'Redo button'; Colors = & $button }
+    ClearBtn            = @{ Label = 'Clear button'; Colors = @{ Background = ''; Text = 'Bad'; Border = '' } }
+    CategoryCombo       = @{ Label = 'Category list'; Colors = & $button }
+    ModelCombo          = @{ Label = 'Model list'; Colors = & $button }
+    NewModelBtn         = @{ Label = '+ Model button'; Colors = & $button }
+    RephraseBtn         = @{ Label = 'Rephrase button'; Colors = & $button }
+    EnhanceBtn          = @{ Label = 'Master Prompter button'; Colors = @{ Background = ''; Text = '' } }
+    CopyBtn             = @{ Label = 'Copy button'; Colors = & $button }
+    OtherAppLabel       = @{ Label = '"From other app" label'; Colors = @{ Text = 'Good' } }
+    ExternalRephraseBtn = @{ Label = 'Other app: Rephrase'; Colors = & $button }
+    ExternalEnhanceBtn  = @{ Label = 'Other app: Master Prompt'; Colors = & $button }
+    PutBackBtn          = @{ Label = 'Copy Back to App button'; Colors = & $button }
+    EdgeTab             = @{ Label = 'Side tab'; Colors = & $button }
+    TabPinBtn           = @{ Label = 'Side tab pin'; Colors = @{ Background = 'Window'; Text = 'Bad' } }
+}
+$script:PartProperties = [ordered]@{
+    Background = [System.Windows.Controls.Border]::BackgroundProperty
+    Text       = [System.Windows.Documents.TextElement]::ForegroundProperty
+    Border     = [System.Windows.Controls.Border]::BorderBrushProperty
+}
+
+function New-Brush {
+    param([string]$Hex)
+    $brush = New-Object System.Windows.Media.SolidColorBrush([System.Windows.Media.ColorConverter]::ConvertFromString($Hex))
+    $brush.Freeze()
+    return $brush
+}
+
+# Gives one part its custom colour, or its theme colour when it has none
+function Update-Part {
+    param([string]$Name, [string]$Kind)
+    $element = $script:Window.FindName($Name)
+    $property = $script:PartProperties[$Kind]
+    $custom = $script:Config.customColors["$Name.$Kind"]
+    $key = $script:Parts[$Name].Colors[$Kind]
+    if ($script:Config.customColorsOn -and $custom) { $element.SetValue($property, [System.Windows.Media.Brush](New-Brush $custom)) }
+    elseif ($key) { $element.SetResourceReference($property, "T.$key") }
+    else { $element.ClearValue($property) }
+}
+
+function Set-PartDefault {
+    param([string]$Name, [string]$Kind, [string]$Key)
+    $script:Parts[$Name].Colors[$Kind] = $Key
+    Update-Part $Name $Kind
+}
+
+# The casts matter: WPF rejects the wrapper PowerShell puts around function results
+function Update-Theme {
+    $colors = $script:Themes[$script:Config.theme]
+    for ($i = 0; $i -lt $script:ThemeKeys.Count; $i++) { $script:Window.Resources["T.$($script:ThemeKeys[$i])"] = [System.Windows.Media.Brush](New-Brush $colors[$i]) }
+    # White snow cannot be seen on a light window
+    $script:Window.Resources['T.Snow'] = [System.Windows.Media.Brush](New-Brush $(if (Test-LightTheme $script:Config.theme) { $colors[6] } else { '#FFFFFF' }))
+    foreach ($name in $script:Parts.Keys) {
+        foreach ($kind in @($script:Parts[$name].Colors.Keys)) { Update-Part $name $kind }
+    }
+}
+Update-Theme
+
+# True when a point, in WPF units, is on any connected screen
+function Test-OnScreen {
+    param([double]$X, [double]$Y)
+    $scale = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds.Width / [System.Windows.SystemParameters]::PrimaryScreenWidth
+    $point = New-Object System.Drawing.Point([int]($X * $scale), [int]($Y * $scale))
+    return [bool]([System.Windows.Forms.Screen]::AllScreens | Where-Object { $_.WorkingArea.Contains($point) })
+}
 
 # Restore window size & position
 $workArea = [System.Windows.SystemParameters]::WorkArea
-$script:Window.Width = [math]::Max(460, [double]$script:Config.window.width)
-$script:Window.Height = [math]::Max(170, [double]$script:Config.window.height)
+$script:Window.Width = [math]::Max($script:Window.MinWidth, [double]$script:Config.window.width)
+$script:Window.Height = [math]::Max($script:Window.MinHeight, [double]$script:Config.window.height)
 if ($null -ne $script:Config.window.left -and $null -ne $script:Config.window.top) {
     $l = [double]$script:Config.window.left
     $t = [double]$script:Config.window.top
-    if ($l -lt $workArea.Left - 80 -or $l -gt $workArea.Right - 140) { $l = $workArea.Left + ($workArea.Width - $script:Window.Width) / 2 }
-    if ($t -lt $workArea.Top - 10 -or $t -gt $workArea.Bottom - 80) { $t = $workArea.Bottom - $script:Window.Height - 48 }
+    if (-not (Test-OnScreen ($l + $script:Window.Width / 2) ($t + 30))) {
+        $l = $workArea.Left + ($workArea.Width - $script:Window.Width) / 2
+        $t = $workArea.Bottom - $script:Window.Height - 48
+    }
     $script:Window.Left = $l
     $script:Window.Top = $t
 } else {
@@ -1508,10 +2003,10 @@ function Set-Status {
     $bc = New-Object System.Windows.Media.BrushConverter
     switch ($Tone) {
         'working' { $script:StatusDot.Background = $bc.ConvertFromString('#A1A7B3'); $script:CardBorder.BorderBrush = $bc.ConvertFromString('#525662') }
-        'ok'      { $script:StatusDot.Background = $bc.ConvertFromString('#4ADE80'); $script:CardBorder.BorderBrush = $bc.ConvertFromString('#32353D') }
+        'ok'      { $script:StatusDot.Background = $bc.ConvertFromString('#59D6A0'); Update-Part 'CardBorder' 'Border' }
         'warn'    { $script:StatusDot.Background = $bc.ConvertFromString('#FBBF24'); $script:CardBorder.BorderBrush = $bc.ConvertFromString('#5B4C2A') }
         'error'   { $script:StatusDot.Background = $bc.ConvertFromString('#F87171'); $script:CardBorder.BorderBrush = $bc.ConvertFromString('#5E3135') }
-        default   { $script:StatusDot.Background = $bc.ConvertFromString('#4ADE80'); $script:CardBorder.BorderBrush = $bc.ConvertFromString('#32353D') }
+        default   { $script:StatusDot.Background = $bc.ConvertFromString('#59D6A0'); Update-Part 'CardBorder' 'Border' }
     }
     if ($ResetAfterMs -gt 0) {
         $t = New-Object System.Windows.Threading.DispatcherTimer
@@ -1522,8 +2017,8 @@ function Set-Status {
             if (-not $script:IsBusy) {
                 $script:StatusHint.Text = ''
                 $bc2 = New-Object System.Windows.Media.BrushConverter
-                $script:StatusDot.Background = $bc2.ConvertFromString('#4ADE80')
-                $script:CardBorder.BorderBrush = $bc2.ConvertFromString('#32353D')
+                $script:StatusDot.Background = $bc2.ConvertFromString('#59D6A0')
+                Update-Part 'CardBorder' 'Border'
             }
         })
         $script:StatusResetTimer = $t
@@ -1533,20 +2028,52 @@ function Set-Status {
 
 function Sync-PinUI {
     $script:Window.Topmost = [bool]$script:Config.pinned
-    $bc = New-Object System.Windows.Media.BrushConverter
     if ($script:Config.pinned) {
-        $script:PinLabel.Text = 'Pinned'
-        $script:PinBtn.Foreground = $bc.ConvertFromString('#D4D7DF')
+        $state = 'Pinned: stays on top of other windows. Click to unpin.'
+        Set-PartDefault 'PinBtn' 'Text' 'Good'
     } else {
-        $script:PinLabel.Text = 'Pin'
-        $script:PinBtn.Foreground = $bc.ConvertFromString('#6B707B')
+        $state = 'Not pinned: other windows can cover it. Click to pin.'
+        Set-PartDefault 'PinBtn' 'Text' 'Bad'
     }
+    $script:PinBtn.ToolTip = $state
+    [System.Windows.Automation.AutomationProperties]::SetName($script:PinBtn, $state)
 }
 
 function Sync-AssistUI {
-    $script:AssistPanel.Visibility = if ($script:AssistVisible) { 'Visible' } else { 'Collapsed' }
-    $bc = New-Object System.Windows.Media.BrushConverter
-    $script:AssistToggleBtn.Foreground = if ($script:AssistVisible) { $bc.ConvertFromString('#D4D7DF') } else { $bc.ConvertFromString('#6B707B') }
+    if ($script:AssistHideTimer) { $script:AssistHideTimer.Stop(); $script:AssistHideTimer = $null }
+    $duration = [TimeSpan]::FromMilliseconds(190)
+    if ($script:AssistVisible) {
+        $script:AssistPanel.Visibility = 'Visible'
+        $script:AssistPanel.Opacity = 0
+        $script:AssistPanel.RenderTransformOrigin = New-Object System.Windows.Point(0.5, 0.5)
+        $scale = New-Object System.Windows.Media.ScaleTransform(0.97, 0.97)
+        $script:AssistPanel.RenderTransform = $scale
+        $fadeIn = New-Object System.Windows.Media.Animation.DoubleAnimation(0, 1, $duration)
+        $scaleIn = New-Object System.Windows.Media.Animation.DoubleAnimation(0.97, 1, $duration)
+        $script:AssistPanel.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $fadeIn)
+        $scale.BeginAnimation([System.Windows.Media.ScaleTransform]::ScaleXProperty, $scaleIn)
+        $scale.BeginAnimation([System.Windows.Media.ScaleTransform]::ScaleYProperty, $scaleIn)
+    } elseif ($script:AssistPanel.Visibility -eq 'Visible') {
+        $fadeOut = New-Object System.Windows.Media.Animation.DoubleAnimation(1, 0, $duration)
+        $scaleOut = New-Object System.Windows.Media.Animation.DoubleAnimation(1, 0.97, $duration)
+        $script:AssistPanel.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $fadeOut)
+        if ($script:AssistPanel.RenderTransform -is [System.Windows.Media.ScaleTransform]) {
+            $script:AssistPanel.RenderTransform.BeginAnimation([System.Windows.Media.ScaleTransform]::ScaleXProperty, $scaleOut)
+            $script:AssistPanel.RenderTransform.BeginAnimation([System.Windows.Media.ScaleTransform]::ScaleYProperty, $scaleOut)
+        }
+        $script:AssistHideTimer = New-Object System.Windows.Threading.DispatcherTimer
+        $script:AssistHideTimer.Interval = [TimeSpan]::FromMilliseconds(200)
+        $script:AssistHideTimer.Add_Tick({
+            param($sender, $eventArgs)
+            $sender.Stop()
+            $script:AssistPanel.Visibility = 'Collapsed'
+            $script:AssistPanel.Opacity = 1
+            $script:AssistPanel.RenderTransform = $null
+            $script:AssistHideTimer = $null
+        })
+        $script:AssistHideTimer.Start()
+    }
+    Set-PartDefault 'AssistToggleBtn' 'Text' $(if ($script:AssistVisible) { 'Accent' } else { 'Muted' })
 }
 
 function Update-SnowClip {
@@ -1571,7 +2098,7 @@ function Initialize-SnowFlakes {
         $ellipse = New-Object System.Windows.Shapes.Ellipse
         $ellipse.Width = $size
         $ellipse.Height = $size
-        $ellipse.Fill = [System.Windows.Media.Brushes]::White
+        $ellipse.SetResourceReference([System.Windows.Shapes.Shape]::FillProperty, 'T.Snow')
         $ellipse.Opacity = $opacity
         $ellipse.IsHitTestVisible = $false
         $x = $script:SnowRng.NextDouble() * $w
@@ -1624,10 +2151,9 @@ function Stop-Snow {
 }
 
 function Sync-SnowUI {
-    $bc = New-Object System.Windows.Media.BrushConverter
     if ($script:SnowEnabled) {
-        $script:SnowToggleBtn.Foreground = $bc.ConvertFromString('#BAE6FD')
-        $script:SnowToggleBtn.Background = $bc.ConvertFromString('#243040')
+        Set-PartDefault 'SnowToggleBtn' 'Text' 'Accent'
+        Set-PartDefault 'SnowToggleBtn' 'Background' 'Border'
         $script:SnowToggleBtn.SetValue([System.Windows.Automation.AutomationProperties]::ItemStatusProperty, 'Snow On')
         $script:SnowCanvas.Visibility = 'Visible'
         if ($script:SnowFlakes.Count -eq 0) { Initialize-SnowFlakes }
@@ -1639,8 +2165,8 @@ function Sync-SnowUI {
             $st.Start()
         }
     } else {
-        $script:SnowToggleBtn.Foreground = $bc.ConvertFromString('#6B707B')
-        $script:SnowToggleBtn.Background = [System.Windows.Media.Brushes]::Transparent
+        Set-PartDefault 'SnowToggleBtn' 'Text' 'Muted'
+        Set-PartDefault 'SnowToggleBtn' 'Background' ''
         $script:SnowToggleBtn.SetValue([System.Windows.Automation.AutomationProperties]::ItemStatusProperty, 'Snow Off')
         Stop-Snow
     }
@@ -1648,28 +2174,82 @@ function Sync-SnowUI {
 
 function Sync-ActionButtonUI {
     $active = Get-ActiveModel
+    $script:ProcessingProgress.Visibility = 'Collapsed'
     if ($script:IsBusy) {
-        $script:EnhanceLabel.Text = 'Enhancing...'
+        $script:EnhanceLabel.Text = 'Processing...'
         $script:EnhanceArrow.Visibility = 'Collapsed'
+        $script:ProcessingProgress.Visibility = 'Visible'
         $script:EnhanceBtn.IsEnabled = $false
+        $script:RephraseBtn.IsEnabled = $false
+        $script:ExternalRephraseBtn.IsEnabled = $false
+        $script:ExternalEnhanceBtn.IsEnabled = $false
+        $script:PutBackBtn.IsEnabled = $false
+        $script:ClearBtn.IsEnabled = $false
+        $script:UndoBtn.IsEnabled = $false
+        $script:RedoBtn.IsEnabled = $false
         return
     }
     $script:EnhanceBtn.IsEnabled = $true
+    $script:RephraseBtn.IsEnabled = $true
+    $script:ExternalRephraseBtn.IsEnabled = $true
+    $script:ExternalEnhanceBtn.IsEnabled = $true
+    $script:PutBackBtn.IsEnabled = ($null -ne $script:ExternalTarget)
+    if ($script:ExternalTarget) { $script:PutBackBtn.ToolTip = "Replaces the original text in $($script:ExternalTarget.Name) with the text above." }
+    $script:ClearBtn.IsEnabled = $true
+    $script:UndoBtn.IsEnabled = ($script:UndoStack.Count -gt 0)
+    $script:RedoBtn.IsEnabled = ($script:RedoStack.Count -gt 0)
     if (-not $active) {
         $script:EnhanceLabel.Text = 'Connect Model'
         $script:EnhanceArrow.Visibility = 'Collapsed'
         $script:PromptBox.IsReadOnly = $false
-        $script:PlaceholderText.Text = 'Type your draft here anytime — click "+ Model" or "Connect Model" when ready to enhance.'
+        $script:PlaceholderText.Text = 'Write a draft, then connect a provider to enhance it.'
         return
     }
     $script:PromptBox.IsReadOnly = $false
-    $script:PlaceholderText.Text = 'Type your rough prompt here... Pick a category below, then click Master Prompter (or Ctrl+Enter). Nothing gets sent.'
+    $script:PlaceholderText.Text = 'Write a rough prompt. Add details, constraints, or the outcome you want.'
     $script:EnhanceArrow.Visibility = 'Visible'
-    if ($script:Window.ActualWidth -lt 580 -and $script:Window.ActualWidth -gt 0) {
-        $script:EnhanceLabel.Text = 'MP'
-    } else {
-        $script:EnhanceLabel.Text = 'Master Prompter'
+    $script:EnhanceLabel.Text = 'Master Prompter'
+}
+
+function Find-DescendantScrollViewer {
+    param([System.Windows.DependencyObject]$Element)
+    if ($Element -is [System.Windows.Controls.ScrollViewer]) { return $Element }
+    $count = [System.Windows.Media.VisualTreeHelper]::GetChildrenCount($Element)
+    for ($i = 0; $i -lt $count; $i++) {
+        $found = Find-DescendantScrollViewer ([System.Windows.Media.VisualTreeHelper]::GetChild($Element, $i))
+        if ($found) { return $found }
     }
+    return $null
+}
+
+function Start-SmoothPromptScroll {
+    if (-not $script:PromptScrollViewer) { return }
+    if (-not $script:PromptScrollTimer) {
+        $script:PromptScrollTimer = New-Object System.Windows.Threading.DispatcherTimer
+        $script:PromptScrollTimer.Interval = [TimeSpan]::FromMilliseconds(16)
+        $script:PromptScrollTimer.Add_Tick({
+            if (-not $script:PromptScrollViewer) {
+                $script:PromptScrollTimer.Stop()
+                return
+            }
+            $current = $script:PromptScrollViewer.VerticalOffset
+            $remaining = $script:PromptScrollTarget - $current
+            if ([math]::Abs($remaining) -lt 0.75) {
+                $script:PromptScrollViewer.ScrollToVerticalOffset($script:PromptScrollTarget)
+                $script:PromptScrollTimer.Stop()
+            } else {
+                $script:PromptScrollViewer.ScrollToVerticalOffset($current + ($remaining * 0.28))
+            }
+        })
+    }
+    if (-not $script:PromptScrollTimer.IsEnabled) { $script:PromptScrollTimer.Start() }
+}
+
+function Show-DoneGlow {
+    $pulse = New-Object System.Windows.Media.Animation.DoubleAnimation(0, 1, [TimeSpan]::FromMilliseconds(700))
+    $pulse.AutoReverse = $true
+    $pulse.FillBehavior = 'Stop'
+    $script:DoneGlow.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $pulse)
 }
 
 function Save-DraftText {
@@ -1711,7 +2291,6 @@ function Update-SuggestionPanel {
     if (-not $cat) { return }
 
     $chipStyle = $script:Window.FindResource('ChipBtn')
-    $bc = New-Object System.Windows.Media.BrushConverter
 
     # Template snippet chips (slightly brighter accent border)
     foreach ($tpl in @($cat.templates)) {
@@ -1720,7 +2299,6 @@ function Update-SuggestionPanel {
         $btn.Content = "+ $($tpl.label)"
         $btn.ToolTip = "Insert snippet: $($tpl.text)"
         $btn.Tag = [string]$tpl.text
-        $btn.Foreground = $bc.ConvertFromString('#E1E4EC')
         $btn.Add_Click({
             param($s, $e)
             Insert-SnippetIntoDraft -Snippet ([string]$s.Tag)
@@ -1765,7 +2343,7 @@ function Populate-CategoryCombo {
             if ($c.id -eq $script:Config.activeCategoryId) { $selIdx = $i }
         }
         $sep = New-Object System.Windows.Controls.Separator
-        $sep.Background = (New-Object System.Windows.Media.BrushConverter).ConvertFromString('#2E3138')
+        $sep.SetResourceReference([System.Windows.Controls.Control]::BackgroundProperty, 'T.Border')
         $sep.Margin = New-Object System.Windows.Thickness(4, 3, 4, 3)
         $script:CategoryCombo.Items.Add($sep) | Out-Null
 
@@ -1802,18 +2380,18 @@ function Populate-ModelCombo {
             $item = New-Object System.Windows.Controls.ComboBoxItem
             $item.Content = $label
             $item.Tag = "model|$($m.id)"
-            $item.ToolTip = "$($meta.Label): $($m.modelName) (temp $($m.settings.temperature), max $($m.settings.maxOutputTokens))"
+            $item.ToolTip = "$($meta.Label): $($m.modelName)"
             $idx = $script:ModelCombo.Items.Add($item)
             if ($m.id -eq $script:Config.activeModelId) { $selIdx = $idx }
         }
         if ($models.Count -gt 0) {
             $sep = New-Object System.Windows.Controls.Separator
-            $sep.Background = (New-Object System.Windows.Media.BrushConverter).ConvertFromString('#2E3138')
+            $sep.SetResourceReference([System.Windows.Controls.Control]::BackgroundProperty, 'T.Border')
             $sep.Margin = New-Object System.Windows.Thickness(4, 3, 4, 3)
             $script:ModelCombo.Items.Add($sep) | Out-Null
         }
         $addItem = New-Object System.Windows.Controls.ComboBoxItem
-        $addItem.Content = '+ New Model...'
+        $addItem.Content = '+ Add model...'
         $addItem.Tag = 'action|newmodel'
         $script:ModelCombo.Items.Add($addItem) | Out-Null
 
@@ -1840,12 +2418,12 @@ function Open-ModelModal {
         }
     }
 
-    $titleText = if ($existing) { "Update Model — $($existing.displayName)" } elseif ($IsFirstLaunch) { 'Connect Your First Model' } else { 'Add New Model' }
-    $saveText = if ($existing) { 'Update Model' } elseif ($IsFirstLaunch) { 'Save & Start' } else { 'Save Model' }
+    $titleText = if ($existing) { "Edit Model — $($existing.displayName)" } elseif ($IsFirstLaunch) { 'Connect Your First Model' } else { 'Add a Model' }
+    $saveText = if ($existing) { 'Save changes' } elseif ($IsFirstLaunch) { 'Save & Start' } else { 'Save Model' }
     $subtitle = if ($IsFirstLaunch) {
-        'Master Prompter needs one connected model. API keys are encrypted locally with Windows DPAPI and stay on your PC.'
+        'Master Prompter needs one connected model. Your API key is stored encrypted on this PC and only sent to the provider you choose.'
     } else {
-        'Choose a provider, enter its API key once, and switch anytime from Active Model without re-entering the key.'
+        'Choose a provider and enter its API key once. After that, you can switch models from the list in the main window.'
     }
 
     $titleXml = [System.Security.SecurityElement]::Escape($titleText)
@@ -1855,7 +2433,7 @@ function Open-ModelModal {
     [xml]$xaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="$titleXml" Width="480" Height="560"
+        Title="$titleXml" Width="480" Height="600"
         WindowStartupLocation="CenterOwner" ResizeMode="NoResize"
         Background="#16171B" Foreground="#ECEEF2" Topmost="True" FontFamily="Segoe UI">
     <Window.Resources>
@@ -1870,11 +2448,11 @@ $($script:SharedDarkStyles)
             <ComboBox x:Name="ProviderCombo" Style="{StaticResource DarkCombo}"/>
             <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
                 <TextBlock x:Name="ProviderHint" Text="Get an API key:" Foreground="#8E939E" FontSize="11.5" VerticalAlignment="Center"/>
-                <Button x:Name="GetKeyBtn" Content="Open key page ↗" Style="{StaticResource GhostBtn}" Padding="8,3" FontSize="11" Margin="8,0,0,0"/>
+                <Button x:Name="GetKeyBtn" Content="Open page ↗" Style="{StaticResource GhostBtn}" Padding="8,3" FontSize="11" Margin="8,0,0,0"/>
             </StackPanel>
 
             <StackPanel x:Name="ApiKeyPanel">
-                <TextBlock Text="API KEY (encrypted locally via DPAPI)" Style="{StaticResource Label}"/>
+                <TextBlock Text="API KEY (stored encrypted on this PC)" Style="{StaticResource Label}"/>
                 <PasswordBox x:Name="KeyBox" Background="#202227" Foreground="#ECEEF2" BorderBrush="#32353D" BorderThickness="1" Padding="9,7" FontSize="12.5" CaretBrush="#ECEEF2"/>
             </StackPanel>
 
@@ -1893,21 +2471,22 @@ $($script:SharedDarkStyles)
                 <Button x:Name="FetchBtn" Grid.Column="1" Content="↻ Fetch Models" Style="{StaticResource GhostBtn}"/>
             </Grid>
 
-            <TextBlock Text="DISPLAY LABEL (optional)" Style="{StaticResource Label}"/>
+            <TextBlock Text="NAME IN YOUR LIST (optional)" Style="{StaticResource Label}"/>
             <TextBox x:Name="DisplayBox" Style="{StaticResource Input}"/>
 
-            <Grid Margin="0,12,0,0">
+            <TextBlock Text="Fine-tuning: you can leave these as they are." Foreground="#8E939E" FontSize="12" Margin="0,16,0,0"/>
+            <Grid Margin="0,6,0,0">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*"/>
                     <ColumnDefinition Width="12"/>
                     <ColumnDefinition Width="*"/>
                 </Grid.ColumnDefinitions>
                 <StackPanel Grid.Column="0">
-                    <TextBlock Text="TEMPERATURE (0.0 – 1.5)" Foreground="#8E939E" FontSize="11" FontWeight="SemiBold" Margin="0,0,0,4"/>
+                    <TextBlock Text="CREATIVITY (0 exact, 1.5 free)" Foreground="#8E939E" FontSize="11" FontWeight="SemiBold" Margin="0,0,0,4"/>
                     <TextBox x:Name="TempBox" Style="{StaticResource Input}" Text="0.35"/>
                 </StackPanel>
                 <StackPanel Grid.Column="2">
-                    <TextBlock Text="MAX OUTPUT TOKENS" Foreground="#8E939E" FontSize="11" FontWeight="SemiBold" Margin="0,0,0,4"/>
+                    <TextBlock Text="LONGEST ANSWER (tokens)" Foreground="#8E939E" FontSize="11" FontWeight="SemiBold" Margin="0,0,0,4"/>
                     <TextBox x:Name="MaxTokBox" Style="{StaticResource Input}" Text="4096"/>
                 </StackPanel>
             </Grid>
@@ -2015,14 +2594,16 @@ $($script:SharedDarkStyles)
         $ui.StatusText.Foreground = $bc.ConvertFromString('#8E939E')
         $ui.StatusText.Text = "Fetching live models from $($script:Providers[$provId].Short)..."
         try {
-            $models = Fetch-ProviderModels -Provider $provId -ApiKey $ui.KeyBox.Password.Trim() -BaseUrl $ui.BaseUrlBox.Text.Trim()
+            $ui.Window.Dispatcher.Invoke([Action]{}, [System.Windows.Threading.DispatcherPriority]::Background)
+            # @() keeps a single model a list; without it, only the first letter of its name was used
+            $models = @(Fetch-ProviderModels -Provider $provId -ApiKey $ui.KeyBox.Password.Trim() -BaseUrl $ui.BaseUrlBox.Text.Trim())
             if ($models.Count -eq 0) { $ui.StatusText.Text = 'No models returned.'; return }
             $prev = $ui.ModelNameCombo.Text
             $ui.ModelNameCombo.Items.Clear()
             foreach ($mn in $models) { $ui.ModelNameCombo.Items.Add($mn) | Out-Null }
             if ($prev -and ($models -contains $prev)) { $ui.ModelNameCombo.Text = $prev } else { $ui.ModelNameCombo.Text = $models[0] }
             $ui.StatusText.Foreground = $bc.ConvertFromString('#4ADE80')
-            $ui.StatusText.Text = "Loaded $($models.Count) live models."
+            $ui.StatusText.Text = "Models found: $($models.Count)"
         } catch {
             $ui.StatusText.Foreground = $bc.ConvertFromString('#F87171')
             $ui.StatusText.Text = "Fetch failed: $($_.Exception.Message)"
@@ -2052,7 +2633,7 @@ $($script:SharedDarkStyles)
         $ui.StatusText.Text = "Testing $($script:Providers[$provId].Short) · $mName..."
         $ui.Window.Dispatcher.Invoke([Action]{}, [System.Windows.Threading.DispatcherPriority]::Background)
         try {
-            $res = & $script:CallAiScript $provId $key $mName $baseUrl 0.2 128 'Rewrite in 1 crisp sentence. Output only the sentence.' 'make a button that improves my prompts'
+            $res = & $script:CallAiScript $provId $key $mName $baseUrl 0.2 2048 'Rewrite in 1 crisp sentence. Output only the sentence.' 'make a button that improves my prompts'
             $ui.StatusText.Foreground = $bc.ConvertFromString('#4ADE80')
             $ui.StatusText.Text = "Connection OK! Sample: $res"
         } catch {
@@ -2092,13 +2673,13 @@ $($script:SharedDarkStyles)
             }
         }
         $temp = 0.35
-        if (-not [double]::TryParse($ui.TempBox.Text.Trim(), [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$temp) -or $temp -lt 0.0 -or $temp -gt 1.5) {
-            $ui.WarnText.Text = 'Temperature must be between 0.0 and 1.5.'
+        if (-not [double]::TryParse($ui.TempBox.Text.Trim().Replace(',', '.'), [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$temp) -or $temp -lt 0.0 -or $temp -gt 1.5) {
+            $ui.WarnText.Text = 'Creativity must be between 0 and 1.5.'
             $ui.WarnBanner.Visibility = 'Visible'; return
         }
         $maxTok = 4096
         if (-not [int]::TryParse($ui.MaxTokBox.Text.Trim(), [ref]$maxTok) -or $maxTok -lt 256 -or $maxTok -gt 16384) {
-            $ui.WarnText.Text = 'Max output tokens must be between 256 and 16384.'
+            $ui.WarnText.Text = 'Longest answer must be between 256 and 16384 tokens.'
             $ui.WarnBanner.Visibility = 'Visible'; return
         }
 
@@ -2106,7 +2687,7 @@ $($script:SharedDarkStyles)
         foreach ($em in @($script:Config.models)) {
             if ($ui.ExistingId -and $em.id -eq $ui.ExistingId) { continue }
             if ($em.provider.ToLowerInvariant() -eq $provId.ToLowerInvariant() -and $em.modelName.ToLowerInvariant() -eq $mName.ToLowerInvariant()) {
-                $ui.WarnText.Text = "This model is already saved under $($meta.Short) ($mName). Select it from Active Model or update it in Settings."
+                $ui.WarnText.Text = "This model is already saved under $($meta.Short) ($mName). Choose it from the model list, or edit it in Settings."
                 $ui.WarnBanner.Visibility = 'Visible'; return
             }
         }
@@ -2373,6 +2954,12 @@ $($script:SharedDarkStyles)
     Update-SuggestionPanel
 }
 
+# Asks before something is removed that Undo cannot bring back
+function Confirm-Loss {
+    param($Owner, [string]$Question)
+    return ([System.Windows.MessageBox]::Show($Owner, $Question, 'Master Prompter', 'YesNo', 'Warning', 'No') -eq 'Yes')
+}
+
 # -------- MODAL 3: Manage Categories --------
 function Open-ManageCategoriesModal {
     [xml]$xaml = @"
@@ -2396,7 +2983,7 @@ $($script:SharedDarkStyles)
         </StackPanel>
         <ListBox x:Name="CatList" Grid.Row="1" Background="#1D1F25" Foreground="#ECEEF2" BorderBrush="#32353D" BorderThickness="1" Padding="4"/>
         <StackPanel Grid.Row="2" Orientation="Horizontal" Margin="0,12,0,0" HorizontalAlignment="Right">
-            <Button x:Name="ResetBtn" Content="Reset Starters" Style="{StaticResource GhostBtn}" Margin="0,0,8,0"/>
+            <Button x:Name="ResetBtn" Content="Reset starters" Style="{StaticResource GhostBtn}" Margin="0,0,8,0"/>
             <Button x:Name="DeleteBtn" Content="Delete" Style="{StaticResource DangerBtn}" Margin="0,0,8,0"/>
             <Button x:Name="EditBtn" Content="Edit" Style="{StaticResource GhostBtn}" Margin="0,0,8,0"/>
             <Button x:Name="NewBtn" Content="+ New" Style="{StaticResource PrimaryBtn}"/>
@@ -2450,6 +3037,7 @@ $($script:SharedDarkStyles)
             [System.Windows.Forms.MessageBox]::Show("Starter categories cannot be deleted (you can edit them or reset starters).", 'Master Prompter') | Out-Null
             return
         }
+        if (-not (Confirm-Loss $script:ManageCatUI.Window "Delete the category '$($c.name)'?")) { return }
         $script:CategoriesData.categories = @(@($script:CategoriesData.categories) | Where-Object { $_.id -ne $cid })
         Save-Categories
         if ($script:Config.activeCategoryId -eq $cid) {
@@ -2461,6 +3049,7 @@ $($script:SharedDarkStyles)
         Update-SuggestionPanel
     })
     $script:ManageCatUI.ResetBtn.Add_Click({
+        if (-not (Confirm-Loss $script:ManageCatUI.Window 'Reset the starter categories? Your changes to them will be lost. Your own categories stay.')) { return }
         $defaults = Get-DefaultCategoriesData
         $customs = @(@($script:CategoriesData.categories) | Where-Object { -not $_.isStarter })
         $script:CategoriesData.categories = @($defaults.categories) + $customs
@@ -2474,12 +3063,384 @@ $($script:SharedDarkStyles)
     $script:ManageCatUI = $null
 }
 
-# -------- MODAL 4: Manage Saved Models (Settings gear) --------
+# -------- Theme and colors --------
+function Get-PartColor {
+    param([string]$Name, [string]$Kind)
+    $brush = $script:Window.FindName($Name).GetValue($script:PartProperties[$Kind])
+    if ($brush -is [System.Windows.Media.SolidColorBrush] -and $brush.Color.A -gt 0) { return $brush.Color }
+    # A see-through button shows the window behind it
+    return $script:Window.FindName('CardBorder').Background.Color
+}
+
+# Accepts #RRGGBB, RRGGBB, #RGB, rgb(1, 2, 3) and 1, 2, 3. Returns $null for anything else.
+function ConvertTo-Color {
+    param([string]$Text)
+    $value = $Text.Trim()
+    if ($value -match '^#?([0-9A-Fa-f]{3})$') { $value = -join ($matches[1].ToCharArray() | ForEach-Object { "$_$_" }) }
+    if ($value -match '^#?([0-9A-Fa-f]{6})$') { return [System.Windows.Media.ColorConverter]::ConvertFromString("#$($matches[1])") }
+    if ($value -match '^(?:rgb\()?\s*(\d{1,3})\s*[, ]\s*(\d{1,3})\s*[, ]\s*(\d{1,3})\s*\)?$') {
+        $rgb = [int]$matches[1], [int]$matches[2], [int]$matches[3]
+        if (($rgb | Measure-Object -Maximum).Maximum -le 255) { return [System.Windows.Media.Color]::FromRgb($rgb[0], $rgb[1], $rgb[2]) }
+    }
+    return $null
+}
+
+# Shows a colour in the wheel and the fields. $Skip is the field being typed in, which must not be rewritten.
+function Show-PickerColor {
+    param([System.Windows.Media.Color]$Color, $Skip)
+    $ui = $script:ThemeUI
+    $hsv = [MasterPrompterNative.Win32]::RgbToHsv($Color.R, $Color.G, $Color.B)
+    # Grey and black have no hue or saturation of their own, so the marker stays where it was
+    if ($hsv[2] -gt 0) { $ui.Sat = $hsv[1]; if ($hsv[1] -gt 0) { $ui.Hue = $hsv[0] } }
+    $ui.Updating = $true
+    $ui.Bright.Value = $hsv[2] * 100
+    $ui.Swatch.Background = New-Object System.Windows.Media.SolidColorBrush($Color)
+    foreach ($field in $ui.Hex, $ui.Red, $ui.Green, $ui.Blue) { $field.BorderBrush = New-Brush '#32353D' }
+    if ($Skip -ne $ui.Hex) { $ui.Hex.Text = '#{0:X2}{1:X2}{2:X2}' -f $Color.R, $Color.G, $Color.B }
+    if ($Skip -ne $ui.Red) { $ui.Red.Text = [string]$Color.R }
+    if ($Skip -ne $ui.Green) { $ui.Green.Text = [string]$Color.G }
+    if ($Skip -ne $ui.Blue) { $ui.Blue.Text = [string]$Color.B }
+    $angle = $ui.Hue * [math]::PI / 180
+    [System.Windows.Controls.Canvas]::SetLeft($ui.Marker, 90 + [math]::Cos($angle) * $ui.Sat * 90 - 7)
+    [System.Windows.Controls.Canvas]::SetTop($ui.Marker, 90 + [math]::Sin($angle) * $ui.Sat * 90 - 7)
+    $ui.Updating = $false
+}
+
+function Use-PickerColor {
+    param([System.Windows.Media.Color]$Color, $Skip)
+    $ui = $script:ThemeUI
+    if (-not $script:Config.customColorsOn) { $script:Config.customColorsOn = $true; Update-Theme; Sync-ThemeButtons }
+    $script:Config.customColors["$($ui.Part).$($ui.Kind)"] = '#{0:X2}{1:X2}{2:X2}' -f $Color.R, $Color.G, $Color.B
+    Update-Part $ui.Part $ui.Kind
+    Show-PickerColor $Color $Skip
+}
+
+function Select-Part {
+    param([string]$Name, [string]$Kind = '')
+    $ui = $script:ThemeUI
+    $colors = $script:Parts[$Name].Colors
+    if (-not $Kind -or -not $colors.ContainsKey($Kind)) { $Kind = @($script:PartProperties.Keys | Where-Object { $colors.ContainsKey($_) })[0] }
+    $ui.Part = $Name
+    $ui.Kind = $Kind
+    $ui.Updating = $true
+    $ui.PartList.SelectedIndex = @($script:Parts.Keys).IndexOf($Name)
+    foreach ($option in $script:PartProperties.Keys) {
+        $ui[$option].IsEnabled = $colors.ContainsKey($option)
+        $ui[$option].IsChecked = ($option -eq $Kind)
+    }
+    $ui.Updating = $false
+    Show-PickerColor (Get-PartColor $Name $Kind)
+}
+
+function Get-ActiveTheme { if ($script:Config.customColorsOn) { 'Custom' } else { $script:Config.theme } }
+
+function Sync-ThemeButtons {
+    $active = Get-ActiveTheme
+    foreach ($button in @($script:ThemeUI.DarkThemes.Children) + @($script:ThemeUI.LightThemes.Children) + $script:ThemeUI.Custom) {
+        $isActive = $button.Tag -eq $active
+        $button.Content = if ($isActive) { "✓ $($button.Tag)" } else { $button.Tag }
+        $button.FontWeight = if ($isActive) { 'Bold' } else { 'Normal' }
+    }
+    $script:ThemeUI.CustomPanel.Visibility = if ($active -eq 'Custom') { 'Visible' } else { 'Collapsed' }
+}
+
+# The smallest part under the pointer. Works for disabled buttons too.
+function Find-PartAt {
+    param([System.Windows.Point]$Point)
+    $found = $null
+    foreach ($name in $script:Parts.Keys) {
+        $element = $script:Window.FindName($name)
+        if (-not $element.IsVisible -or $element.ActualWidth -le 0) { continue }
+        $area = $element.TransformToAncestor($script:Window).TransformBounds((New-Object System.Windows.Rect(0, 0, $element.ActualWidth, $element.ActualHeight)))
+        if ($area.Contains($Point) -and (-not $found -or $area.Width * $area.Height -lt $found.Area.Width * $found.Area.Height)) {
+            $found = [pscustomobject]@{ Name = $name; Area = $area }
+        }
+    }
+    return $found
+}
+
+function Set-PickMode {
+    param([bool]$On)
+    $script:PickMode = $On
+    $script:PickOutline.Visibility = 'Collapsed'
+    [System.Windows.Input.Mouse]::OverrideCursor = if ($On) { [System.Windows.Input.Cursors]::Cross } else { $null }
+    if ($script:ThemeUI) { $script:ThemeUI.Pick.Content = if ($On) { 'Now click any part of Master Prompter (Esc cancels)' } else { 'Click a part of the window' } }
+}
+
+function Open-ThemeWindow {
+    if ($script:ThemeUI) { $script:ThemeUI.Window.Activate() | Out-Null; return }
+    [xml]$xaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Theme and Colors" Width="430" SizeToContent="Height" ResizeMode="NoResize" ShowInTaskbar="False"
+        Background="#16171B" Foreground="#ECEEF2" Topmost="True" FontFamily="Segoe UI">
+    <Window.Resources>
+$($script:SharedDarkStyles)
+        <Style TargetType="RadioButton">
+            <Setter Property="Foreground" Value="#ECEEF2"/>
+            <Setter Property="Margin" Value="0,0,16,0"/>
+            <Setter Property="FontSize" Value="12.5"/>
+            <Style.Triggers><Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.4"/></Trigger></Style.Triggers>
+        </Style>
+    </Window.Resources>
+    <StackPanel Margin="18,12,18,16">
+        <TextBlock Text="Dark themes" FontSize="14" FontWeight="SemiBold" Foreground="#FFFFFF" Margin="0,0,0,6"/>
+        <UniformGrid x:Name="DarkThemes" Columns="4"/>
+        <TextBlock Text="Light themes" FontSize="14" FontWeight="SemiBold" Foreground="#FFFFFF" Margin="0,6,0,6"/>
+        <UniformGrid x:Name="LightThemes" Columns="4"/>
+        <TextBlock Text="Your own colors" FontSize="14" FontWeight="SemiBold" Foreground="#FFFFFF" Margin="0,6,0,2"/>
+        <TextBlock Text="Starts from the theme above. Choose Custom to change single parts." Foreground="#8E939E" FontSize="12" Margin="0,0,0,6"/>
+        <Button x:Name="Custom" Tag="Custom" Style="{StaticResource GhostBtn}" HorizontalAlignment="Left" MinWidth="96"/>
+        <StackPanel x:Name="CustomPanel">
+        <TextBlock Text="1. What do you want to color?" FontWeight="SemiBold" Margin="0,14,0,6"/>
+        <Button x:Name="Pick" Style="{StaticResource PrimaryBtn}"/>
+        <ComboBox x:Name="PartList" Style="{StaticResource DarkCombo}" Margin="0,6,0,0" AutomationProperties.Name="Part to color" ToolTip="Or choose the part from this list"/>
+        <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+            <RadioButton x:Name="Background" Content="Background"/>
+            <RadioButton x:Name="Text" Content="Text"/>
+            <RadioButton x:Name="Border" Content="Border"/>
+        </StackPanel>
+        <TextBlock Text="2. Pick a color. It is saved right away." FontWeight="SemiBold" Margin="0,14,0,8"/>
+        <Grid>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+            <StackPanel>
+                <Canvas x:Name="Wheel" Width="180" Height="180" Background="Transparent" Cursor="Cross">
+                    <Image x:Name="WheelImage" Width="180" Height="180"/>
+                    <Ellipse x:Name="Marker" Width="14" Height="14" Stroke="#FFFFFF" StrokeThickness="2.5" IsHitTestVisible="False">
+                        <Ellipse.Effect><DropShadowEffect BlurRadius="3" ShadowDepth="0" Opacity="1"/></Ellipse.Effect>
+                    </Ellipse>
+                </Canvas>
+                <TextBlock Text="Brightness" Style="{StaticResource Label}"/>
+                <Slider x:Name="Bright" Minimum="0" Maximum="100" LargeChange="10" SmallChange="1" AutomationProperties.Name="Brightness"/>
+            </StackPanel>
+            <StackPanel Grid.Column="1" Margin="18,0,0,0">
+                <Border x:Name="Swatch" Height="34" CornerRadius="8" BorderBrush="#4A4E59" BorderThickness="1"/>
+                <TextBlock Text="Hex or RGB code" Style="{StaticResource Label}"/>
+                <TextBox x:Name="Hex" Style="{StaticResource Input}" AutomationProperties.Name="Hex or RGB code"/>
+                <TextBlock Text="Red, green, blue (0 to 255)" Style="{StaticResource Label}"/>
+                <UniformGrid Columns="3">
+                    <TextBox x:Name="Red" Style="{StaticResource Input}" Margin="0,0,5,0" AutomationProperties.Name="Red"/>
+                    <TextBox x:Name="Green" Style="{StaticResource Input}" Margin="0,0,5,0" AutomationProperties.Name="Green"/>
+                    <TextBox x:Name="Blue" Style="{StaticResource Input}" AutomationProperties.Name="Blue"/>
+                </UniformGrid>
+                <Button x:Name="ResetPart" Content="Undo this color" Style="{StaticResource GhostBtn}" Margin="0,14,0,0"/>
+                <Button x:Name="ResetAll" Content="Remove all my colors" Style="{StaticResource GhostBtn}" Margin="0,6,0,0"/>
+            </StackPanel>
+        </Grid>
+        </StackPanel>
+    </StackPanel>
+</Window>
+"@
+    $sw = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader($xaml)))
+    $sw.Owner = $script:Window
+    if ($script:WpfAppIcon) { $sw.Icon = $script:WpfAppIcon }
+    $ui = @{ Window = $sw; Part = ''; Kind = ''; Hue = 0.0; Sat = 0.0; Updating = $false }
+    foreach ($name in 'DarkThemes', 'LightThemes', 'Custom', 'CustomPanel', 'Pick', 'PartList', 'Background', 'Text', 'Border', 'Wheel', 'WheelImage', 'Marker', 'Bright', 'Swatch', 'Hex', 'Red', 'Green', 'Blue', 'ResetPart', 'ResetAll') {
+        $ui[$name] = $sw.FindName($name)
+    }
+    $script:ThemeUI = $ui
+    $ui.WheelImage.Source = [System.Windows.Media.Imaging.BitmapSource]::Create(
+        360, 360, 192, 192, [System.Windows.Media.PixelFormats]::Bgra32, $null, [MasterPrompterNative.Win32]::ColorWheel(360), 1440)
+
+    foreach ($name in $script:Themes.Keys) {
+        $colors = $script:Themes[$name]
+        $button = New-Object System.Windows.Controls.Button
+        $button.Tag = $name
+        $button.Style = $sw.FindResource('GhostBtn')
+        $button.Margin = New-Object System.Windows.Thickness(0, 0, 6, 6)
+        $button.Padding = New-Object System.Windows.Thickness(2, 7, 2, 7)
+        $button.Background = New-Brush $colors[0]; $button.Foreground = New-Brush $colors[4]; $button.BorderBrush = New-Brush $colors[7]
+        $button.Add_Click({ param($s, $e); Use-Theme $s.Tag })
+        $list = if (Test-LightTheme $name) { $ui.LightThemes } else { $ui.DarkThemes }
+        $list.Children.Add($button) | Out-Null
+    }
+    $ui.Custom.Add_Click({ Use-Theme 'Custom' })
+    foreach ($part in $script:Parts.Values) { $ui.PartList.Items.Add($part.Label) | Out-Null }
+
+    $ui.Pick.Add_Click({ Set-PickMode (-not $script:PickMode) })
+    $ui.PartList.Add_SelectionChanged({
+        if ($script:ThemeUI.Updating) { return }
+        Select-Part @($script:Parts.Keys)[$script:ThemeUI.PartList.SelectedIndex] $script:ThemeUI.Kind
+    })
+    foreach ($kind in $script:PartProperties.Keys) {
+        $ui[$kind].Add_Checked({
+            param($s, $e)
+            if (-not $script:ThemeUI.Updating) { Select-Part $script:ThemeUI.Part $s.Name }
+        })
+    }
+
+    $fromWheel = {
+        param($s, $e)
+        $ui = $script:ThemeUI
+        if ($e.LeftButton -ne 'Pressed') { return }
+        $ui.Wheel.CaptureMouse() | Out-Null
+        $point = $e.GetPosition($ui.Wheel)
+        $ui.Hue = ([math]::Atan2($point.Y - 90, $point.X - 90) * 180 / [math]::PI + 360) % 360
+        $ui.Sat = [math]::Min(1, [math]::Sqrt([math]::Pow($point.X - 90, 2) + [math]::Pow($point.Y - 90, 2)) / 90)
+        # Black stays black wherever you click, so give it some light
+        $value = if ($ui.Bright.Value -lt 5) { 1 } else { $ui.Bright.Value / 100 }
+        $rgb = [MasterPrompterNative.Win32]::HsvToRgb($ui.Hue, $ui.Sat, $value)
+        Use-PickerColor ([System.Windows.Media.Color]::FromRgb($rgb[0], $rgb[1], $rgb[2]))
+    }
+    $ui.Wheel.Add_MouseLeftButtonDown($fromWheel)
+    $ui.Wheel.Add_MouseMove($fromWheel)
+    $ui.Wheel.Add_MouseLeftButtonUp({ $script:ThemeUI.Wheel.ReleaseMouseCapture(); Save-Config })
+    $ui.Bright.Add_ValueChanged({
+        $ui = $script:ThemeUI
+        if ($ui.Updating) { return }
+        $rgb = [MasterPrompterNative.Win32]::HsvToRgb($ui.Hue, $ui.Sat, $ui.Bright.Value / 100)
+        Use-PickerColor ([System.Windows.Media.Color]::FromRgb($rgb[0], $rgb[1], $rgb[2]))
+    })
+    $ui.Bright.Add_LostMouseCapture({ Save-Config })
+
+    $fromFields = {
+        param($s, $e)
+        $ui = $script:ThemeUI
+        if ($ui.Updating) { return }
+        $code = if ($s -eq $ui.Hex) { $ui.Hex.Text } else { "$($ui.Red.Text), $($ui.Green.Text), $($ui.Blue.Text)" }
+        $color = ConvertTo-Color $code
+        $s.BorderBrush = New-Brush $(if ($color) { '#32353D' } else { '#F87171' })
+        if ($color) { Use-PickerColor $color $s; Save-Config }
+    }
+    foreach ($field in $ui.Hex, $ui.Red, $ui.Green, $ui.Blue) { $field.Add_TextChanged($fromFields) }
+
+    $ui.ResetPart.Add_Click({
+        $ui = $script:ThemeUI
+        $script:Config.customColors.Remove("$($ui.Part).$($ui.Kind)")
+        Update-Part $ui.Part $ui.Kind
+        Save-Config
+        Select-Part $ui.Part $ui.Kind
+    })
+    $ui.ResetAll.Add_Click({
+        if (-not (Confirm-Loss $script:ThemeUI.Window 'Remove all your own colors?')) { return }
+        $script:Config.customColors.Clear()
+        $script:Config.customColorsOn = $false
+        Update-Theme
+        Save-Config
+        Sync-ThemeButtons
+        Select-Part $script:ThemeUI.Part $script:ThemeUI.Kind
+    })
+    $sw.Add_PreviewKeyDown({ param($s, $e); if ($e.Key -eq 'Escape' -and $script:PickMode) { Set-PickMode $false; $e.Handled = $true } })
+    $sw.Add_Closed({ Set-PickMode $false; Save-Config; $script:ThemeUI = $null })
+
+    Set-PickMode $false
+    Sync-ThemeButtons
+    Select-Part 'EnhanceBtn'
+
+    # Beside the main window, so its parts can be clicked
+    $area = Get-ScreenArea
+    $right = $script:Window.Left + $script:Window.ActualWidth
+    $sw.WindowStartupLocation = 'Manual'
+    $sw.Left = if ($right + 430 -le $area.Right) { $right } else { [math]::Max($area.Left, $script:Window.Left - 430) }
+    $sw.Top = [math]::Max($area.Top, [math]::Min($script:Window.Top, $area.Bottom - 720))
+    $sw.Show()
+}
+
+function Use-Theme {
+    param([string]$Name)
+    $script:Config.customColorsOn = ($Name -eq 'Custom')
+    if ($Name -ne 'Custom') { $script:Config.theme = $Name }
+    Update-Theme
+    Save-Config
+    if ($script:ThemeUI) {
+        Set-PickMode $false
+        Sync-ThemeButtons
+        Select-Part $script:ThemeUI.Part $script:ThemeUI.Kind
+    }
+}
+
+function New-Menu {
+    # A menu opens outside the window, so it needs the window's theme and styles passed to it
+    $menu = New-Object System.Windows.Controls.ContextMenu
+    $menu.Resources.MergedDictionaries.Add($script:Window.Resources)
+    return $menu
+}
+
+function Add-MenuItem {
+    param($Menu, [string]$Text, [scriptblock]$Action, [bool]$Checked = $false)
+    $item = New-Object System.Windows.Controls.MenuItem
+    $item.Header = $Text
+    $item.IsChecked = $Checked
+    if ($Action) { $item.Add_Click($Action) }
+    $Menu.Items.Add($item) | Out-Null
+    return $item
+}
+
+function Open-SettingsMenu {
+    $menu = New-Menu
+    Add-MenuItem $menu 'Models and API keys...' { Open-ManageModelsModal } | Out-Null
+    Add-MenuItem $menu 'Categories...' { Open-ManageCategoriesModal } | Out-Null
+    $menu.Items.Add((New-Object System.Windows.Controls.Separator)) | Out-Null
+    $themes = Add-MenuItem $menu 'Theme'
+    foreach ($name in @($script:Themes.Keys) + 'Custom') {
+        Add-MenuItem $themes $name { param($s, $e); Use-Theme ([string]$s.Header); if ($s.Header -eq 'Custom') { Open-ThemeWindow } } ($name -eq (Get-ActiveTheme)) | Out-Null
+    }
+    Add-MenuItem $menu 'Theme and colors...' { Open-ThemeWindow } | Out-Null
+    $menu.Items.Add((New-Object System.Windows.Controls.Separator)) | Out-Null
+    Add-MenuItem $menu 'Keep on top of other windows' { Switch-Pin } ([bool]$script:Config.pinned) | Out-Null
+    Add-MenuItem $menu 'Show suggestions (Assist)' { Switch-Assist } $script:AssistVisible | Out-Null
+    Add-MenuItem $menu 'Snow' { Switch-Snow } $script:SnowEnabled | Out-Null
+    $menu.PlacementTarget = $script:ManageModelsBtn
+    $menu.Placement = 'Bottom'
+    $menu.IsOpen = $true
+    $script:SettingsMenu = $menu
+}
+
+function Show-PinHelp {
+    [System.Windows.MessageBox]::Show($script:Window,
+        "Windows did not pin it for you. You can do it yourself:`n`nRight-click the Master Prompter icon on the taskbar and choose 'Pin to taskbar'.",
+        'Master Prompter', 'OK', 'Information') | Out-Null
+}
+
+# Windows only lets an app ask. It shows its own question, and needs a Start menu entry first.
+function Request-TaskbarPin {
+    try {
+        $exe = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+        $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path ([Environment]::GetFolderPath('Programs')) 'Master Prompter.lnk'))
+        $shortcut.TargetPath = $exe
+        $shortcut.WorkingDirectory = $script:AppDir
+        $shortcut.Save()
+
+        Add-Type -AssemblyName System.Runtime.WindowsRuntime
+        $manager = [Windows.UI.Shell.TaskbarManager, Windows.UI.Shell, ContentType = WindowsRuntime]::GetDefault()
+        if (-not $manager.IsPinningAllowed) { throw 'Pinning is not allowed here.' }
+        $asTask = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+            $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+        } | Select-Object -First 1
+        $script:PinTask = $asTask.MakeGenericMethod([bool]).Invoke($null, @($manager.RequestPinCurrentAppAsync()))
+    } catch { Show-PinHelp; return }
+
+    $timer = New-Object System.Windows.Threading.DispatcherTimer
+    $timer.Interval = [TimeSpan]::FromMilliseconds(300)
+    $timer.Add_Tick({
+        param($s, $e)
+        if (-not $script:PinTask.IsCompleted) { return }
+        $s.Stop()
+        if ($script:PinTask.Status -eq 'RanToCompletion' -and $script:PinTask.Result) { Set-Status -Text 'Pinned to the taskbar' -Tone 'ok' -ResetAfterMs 2800 }
+        else { Show-PinHelp }
+    })
+    $timer.Start()
+}
+
+function Show-TaskbarQuestion {
+    # Run from source, the taskbar icon belongs to PowerShell, so pinning it would pin the wrong program
+    $isExe = [System.Diagnostics.Process]::GetCurrentProcess().ProcessName -notmatch '^(powershell|pwsh)'
+    if ($script:Config.taskbarAsked -or -not $isExe) { return }
+    $script:Config.taskbarAsked = $true
+    Save-Config
+    $answer = [System.Windows.MessageBox]::Show($script:Window, 'Do you want to pin Master Prompter to your taskbar?', 'Master Prompter', 'YesNo', 'Question')
+    if ($answer -eq 'Yes') { Request-TaskbarPin }
+}
+
+# -------- MODAL 4: Models and API keys --------
 function Open-ManageModelsModal {
     [xml]$xaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Saved Models &amp; Settings" Width="490" Height="420"
+        Title="Models and API Keys" Width="490" Height="420"
         WindowStartupLocation="CenterOwner" ResizeMode="NoResize"
         Background="#16171B" Foreground="#ECEEF2" Topmost="True" FontFamily="Segoe UI">
     <Window.Resources>
@@ -2492,15 +3453,15 @@ $($script:SharedDarkStyles)
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
         <StackPanel Grid.Row="0" Margin="0,0,0,10">
-            <TextBlock Text="Saved Models" FontSize="17" FontWeight="SemiBold" Foreground="#FFFFFF"/>
-            <TextBlock Text="Each model keeps its own encrypted API key, temperature, and token limit." Foreground="#8E939E" FontSize="12" Margin="0,2,0,0"/>
+            <TextBlock Text="Models and API keys" FontSize="17" FontWeight="SemiBold" Foreground="#FFFFFF"/>
+            <TextBlock Text="● marks the model in use. Select one to edit or remove it." Foreground="#8E939E" FontSize="12" Margin="0,2,0,0"/>
         </StackPanel>
         <ListBox x:Name="ModelList" Grid.Row="1" Background="#1D1F25" Foreground="#ECEEF2" BorderBrush="#32353D" BorderThickness="1" Padding="4"/>
         <StackPanel Grid.Row="2" Orientation="Horizontal" Margin="0,12,0,0" HorizontalAlignment="Right">
-            <Button x:Name="OpenFolderBtn" Content="Open Folder" Style="{StaticResource GhostBtn}" Margin="0,0,8,0"/>
+            <Button x:Name="OpenFolderBtn" Content="Open app folder" Style="{StaticResource GhostBtn}" Margin="0,0,8,0"/>
             <Button x:Name="DeleteBtn" Content="Remove" Style="{StaticResource DangerBtn}" Margin="0,0,8,0"/>
-            <Button x:Name="EditBtn" Content="Update Key / Defaults" Style="{StaticResource GhostBtn}" Margin="0,0,8,0"/>
-            <Button x:Name="AddBtn" Content="+ New Model" Style="{StaticResource PrimaryBtn}"/>
+            <Button x:Name="EditBtn" Content="Edit" Style="{StaticResource GhostBtn}" Margin="0,0,8,0"/>
+            <Button x:Name="AddBtn" Content="+ Add model" Style="{StaticResource PrimaryBtn}"/>
         </StackPanel>
     </Grid>
 </Window>
@@ -2522,7 +3483,7 @@ $($script:SharedDarkStyles)
         foreach ($m in @($script:Config.models)) {
             $li = New-Object System.Windows.Controls.ListBoxItem
             $activeMark = if ($m.id -eq $script:Config.activeModelId) { '● ' } else { '   ' }
-            $li.Content = "$activeMark$($m.displayName)  —  temp $($m.settings.temperature), max $($m.settings.maxOutputTokens)"
+            $li.Content = "$activeMark$($m.displayName)"
             $li.Tag = [string]$m.id
             $li.Padding = New-Object System.Windows.Thickness(8, 6, 8, 6)
             $ui.ModelList.Items.Add($li) | Out-Null
@@ -2546,6 +3507,7 @@ $($script:SharedDarkStyles)
         $sel = $script:ManageModelsUI.ModelList.SelectedItem
         if (-not $sel) { return }
         $mid = [string]$sel.Tag
+        if (-not (Confirm-Loss $script:ManageModelsUI.Window 'Remove this model and its saved API key?')) { return }
         $script:Config.models = @(@($script:Config.models) | Where-Object { $_.id -ne $mid })
         if ($script:Config.activeModelId -eq $mid) {
             $script:Config.activeModelId = if (@($script:Config.models).Count -gt 0) { $script:Config.models[0].id } else { $null }
@@ -2566,6 +3528,7 @@ function Dispose-CurrentJob {
 }
 
 function Start-Enhance {
+    param([ValidateSet('enhance', 'rephrase', 'external-enhance', 'external-rephrase')][string]$Mode = 'enhance')
     if ($script:IsBusy) { return }
 
     $active = Get-ActiveModel
@@ -2593,16 +3556,34 @@ function Start-Enhance {
         $apiKey = $dec.Key
     }
 
-    $cat = Get-ActiveCategory
-    $sysPrompt = Build-SystemPrompt $cat
+    $script:EnhanceMode = $Mode
+    $script:EnhanceCaretIndex = $script:PromptBox.CaretIndex
+    $script:EnhanceSelectionStart = $script:PromptBox.SelectionStart
+    $script:EnhanceSelectionLength = $script:PromptBox.SelectionLength
+    if ($Mode -like '*rephrase') {
+        $sourceApp = if ($Mode -eq 'external-rephrase') { $script:ExternalSourceApp } else { '' }
+        $sysPrompt = Build-RephraseSystemPrompt -SourceApp $sourceApp
+    } else {
+        $cat = Get-ActiveCategory
+        $sysPrompt = Build-SystemPrompt $cat
+    }
 
-    $script:UndoStack.Push($draft)
+    # Use-ExternalText already pushed the draft it replaced
+    if ($Mode -notlike 'external-*') { $script:UndoStack.Push($draft) }
+    $script:RedoStack.Clear()
     $script:UndoBtn.IsEnabled = $true
+    $script:RedoBtn.IsEnabled = $false
     $script:IsBusy = $true
     $script:ModelCombo.IsEnabled = $false
     $script:PromptBox.IsReadOnly = $true
     Sync-ActionButtonUI
-    Set-Status -Text "Analyzing & rewriting ($($active.displayName))..." -Tone 'working'
+    $operationText = switch ($Mode) {
+        'rephrase' { 'Rephrasing' }
+        'external-rephrase' { "Rephrasing text from $script:ExternalSourceApp" }
+        'external-enhance' { "Rewriting text from $script:ExternalSourceApp" }
+        default { 'Analyzing & rewriting' }
+    }
+    Set-Status -Text "$operationText ($($active.displayName))..." -Tone 'working'
 
     $rs = [runspacefactory]::CreateRunspace()
     $rs.Open()
@@ -2617,20 +3598,345 @@ function Start-Enhance {
         AddArgument([int]$active.settings.maxOutputTokens).
         AddArgument([string]$sysPrompt).
         AddArgument([string]$draft) | Out-Null
+    if ($Mode -like '*rephrase') {
+        $ps.AddArgument('Rephrase the text below. Output ONLY the rephrased text, never your analysis or notes about it.') | Out-Null
+    }
 
     $handle = $ps.BeginInvoke()
     $script:CurrentRunspace = $rs
     $script:CurrentJob = [pscustomobject]@{ Ps = $ps; Handle = $handle }
 }
 
+function Clear-AllPromptText {
+    if ($script:IsBusy -or [string]::IsNullOrEmpty($script:PromptBox.Text)) { return }
+    $script:UndoStack.Push($script:PromptBox.Text)
+    $script:RedoStack.Clear()
+    $script:UndoBtn.IsEnabled = $true
+    $script:RedoBtn.IsEnabled = $false
+    $script:PromptBox.Clear()
+    Save-DraftText
+    if ($script:AssistVisible) { Update-SuggestionPanel }
+    Set-Status -Text 'Draft text cleared — Undo restores it' -Tone 'ok' -ResetAfterMs 1800
+    $script:PromptBox.Focus() | Out-Null
+}
+
 function Undo-LastEnhance {
     if ($script:IsBusy -or $script:UndoStack.Count -eq 0) { return }
+    $script:RedoStack.Push([string]$script:PromptBox.Text)
     $prev = $script:UndoStack.Pop()
     $script:PromptBox.Text = $prev
     $script:PromptBox.CaretIndex = $prev.Length
     $script:UndoBtn.IsEnabled = ($script:UndoStack.Count -gt 0)
+    $script:RedoBtn.IsEnabled = $true
     $script:PromptBox.Focus() | Out-Null
     Set-Status -Text 'Original draft restored' -Tone 'ok' -ResetAfterMs 1600
+}
+
+function Redo-LastChange {
+    if ($script:IsBusy -or $script:RedoStack.Count -eq 0) { return }
+    $script:UndoStack.Push([string]$script:PromptBox.Text)
+    $next = $script:RedoStack.Pop()
+    $script:PromptBox.Text = $next
+    $script:PromptBox.CaretIndex = $next.Length
+    $script:UndoBtn.IsEnabled = ($script:UndoStack.Count -gt 0)
+    $script:RedoBtn.IsEnabled = ($script:RedoStack.Count -gt 0)
+    $script:PromptBox.Focus() | Out-Null
+    Set-Status -Text 'Draft change restored' -Tone 'ok' -ResetAfterMs 1600
+}
+
+function Get-SourceApp {
+    $hwnd = [MasterPrompterNative.Win32]::FindSourceWindow([uint32]$PID)
+    if ($hwnd -eq [IntPtr]::Zero) { return $null }
+    [uint32]$sourcePid = 0
+    [MasterPrompterNative.Win32]::GetWindowThreadProcessId($hwnd, [ref]$sourcePid) | Out-Null
+    $name = ''
+    try {
+        $process = Get-Process -Id $sourcePid
+        # Store apps share one host process, so their window title is the useful name
+        if ($process.ProcessName -eq 'ApplicationFrameHost') { $name = [MasterPrompterNative.Win32]::WindowTitle($hwnd) }
+        elseif ($process.Description) { $name = $process.Description }
+        else { $name = $process.ProcessName }
+    } catch { }
+    if (-not $name) { $name = 'the other app' }
+    return [pscustomobject]@{ Hwnd = $hwnd; Name = $name }
+}
+
+function Enter-App {
+    param([IntPtr]$Hwnd)
+    [MasterPrompterNative.Win32]::SetForegroundWindow($Hwnd) | Out-Null
+    for ($i = 0; $i -lt 20 -and [MasterPrompterNative.Win32]::GetForegroundWindow() -ne $Hwnd; $i++) { Start-Sleep -Milliseconds 25 }
+    if ([MasterPrompterNative.Win32]::GetForegroundWindow() -ne $Hwnd) { return $false }
+    Start-Sleep -Milliseconds 120
+    return $true
+}
+
+# Returns $null when the clipboard holds something that cannot be put back
+function Get-ClipboardBackup {
+    try {
+        $backup = New-Object System.Windows.Forms.DataObject
+        $old = [System.Windows.Forms.Clipboard]::GetDataObject()
+        $formats = @(if ($old) { $old.GetFormats($false) })
+        foreach ($format in $formats) {
+            try { $data = $old.GetData($format, $false); if ($null -ne $data) { $backup.SetData($format, $false, $data) } } catch { }
+        }
+        $saved = @($backup.GetFormats($false)).Count
+        if ($formats.Count -gt 0 -and $saved -eq 0) { return $null }
+        return [pscustomobject]@{ Data = $backup; IsEmpty = ($saved -eq 0) }
+    } catch { return $null }
+}
+
+function Restore-Clipboard {
+    param($Backup)
+    try {
+        if ($Backup.IsEmpty) { [System.Windows.Forms.Clipboard]::Clear() } else { [System.Windows.Forms.Clipboard]::SetDataObject($Backup.Data, $true, 5, 50) }
+    } catch { }
+}
+
+# Copies through the clipboard for apps that do not expose their text, then puts the old contents back
+function Copy-SelectionFromApp {
+    $backup = Get-ClipboardBackup
+    if (-not $backup) { return '' }
+    $before = [MasterPrompterNative.Win32]::GetClipboardSequenceNumber()
+    # Ctrl+Insert, because Ctrl+C would stop a running command in a terminal
+    [System.Windows.Forms.SendKeys]::SendWait('^{INSERT}')
+    for ($i = 0; $i -lt 20 -and [MasterPrompterNative.Win32]::GetClipboardSequenceNumber() -eq $before; $i++) { Start-Sleep -Milliseconds 25 }
+    if ([MasterPrompterNative.Win32]::GetClipboardSequenceNumber() -eq $before) { return '' }
+    Start-Sleep -Milliseconds 50
+    try { return [System.Windows.Forms.Clipboard]::GetText() } catch { return '' } finally { Restore-Clipboard $backup }
+}
+
+# Apps report line breaks and embedded objects differently
+function Format-AppText {
+    param([string]$Text)
+    return ($Text -replace [string][char]0xFFFC, '' -replace "`r`n|`r|`n", "`r`n")
+}
+
+function Test-SameText {
+    param([string]$A, [string]$B)
+    return (($A -replace '\s', '') -ceq ($B -replace '\s', ''))
+}
+
+function Read-TextBox {
+    param([System.Windows.Automation.AutomationElement]$Element)
+    $limit = 20001
+    $textPattern = $null; $valuePattern = $null
+    $hasText = $Element.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$textPattern)
+    $hasValue = $Element.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$valuePattern)
+    # A read-only element, such as a web page, is not a text box
+    $editable = if ($hasValue) { -not $valuePattern.Current.IsReadOnly } else { $hasText }
+    $ranges = @(if ($hasText) { $textPattern.GetSelection() })
+    $all = if (-not $editable) { '' } elseif ($hasText) { $textPattern.DocumentRange.GetText($limit) } else { $valuePattern.Current.Value }
+    # Chrome reports the label or placeholder of an empty box as its text, but leaves the value blank
+    if ($hasValue -and $Element.Current.FrameworkId -eq 'Chrome' -and [string]::IsNullOrWhiteSpace($valuePattern.Current.Value)) { $all = '' }
+    return [pscustomobject]@{
+        Editable    = $editable
+        TextPattern = if ($hasText) { $textPattern } else { $null }
+        Ranges      = $ranges
+        Selected    = Format-AppText ((@($ranges | ForEach-Object { $_.GetText($limit) })) -join "`r`n")
+        All         = Format-AppText $all
+    }
+}
+
+function Find-TextBoxes {
+    param([IntPtr]$Hwnd)
+    $ae = [System.Windows.Automation.AutomationElement]
+    $is = { param($property, $value) New-Object System.Windows.Automation.PropertyCondition($property, $value) }
+    $types = New-Object System.Windows.Automation.OrCondition(
+        (& $is $ae::ControlTypeProperty ([System.Windows.Automation.ControlType]::Edit)),
+        (& $is $ae::ControlTypeProperty ([System.Windows.Automation.ControlType]::Document)))
+    $condition = New-Object System.Windows.Automation.AndCondition(
+        $types, (& $is $ae::IsPasswordProperty $false), (& $is $ae::IsOffscreenProperty $false), (& $is $ae::IsEnabledProperty $true))
+    foreach ($element in $ae::FromHandle($Hwnd).FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition)) {
+        try {
+            # Browser address bars, and the edit part of drop-downs such as Word's font list
+            if ($element.Current.ClassName -eq 'OmniboxViewViews' -or $element.Current.AutomationId -eq 'urlbar-input') { continue }
+            $parent = [System.Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($element)
+            if ($parent -and $parent.Current.ControlType -eq [System.Windows.Automation.ControlType]::ComboBox) { continue }
+            $box = Read-TextBox $element
+            if ($box.Editable -and -not [string]::IsNullOrWhiteSpace($box.All)) {
+                [pscustomobject]@{ Text = $box.All; Element = $element; Whole = $true; Ranges = @(); CanReplace = $true }
+            }
+        } catch { }
+    }
+}
+
+# Looks in the foreground app for selected text, then for text boxes with text in them
+function Read-ForegroundText {
+    param([IntPtr]$Hwnd)
+    $class = [MasterPrompterNative.Win32]::WindowClass($Hwnd)
+    $isTerminal = $class -match '^(ConsoleWindowClass|CASCADIA_HOSTING_WINDOW_CLASS|mintty|PuTTY|VirtualConsoleClass)$'
+    # Browsers and apps built on them only start describing their content once asked
+    $attempts = if ($class -match '^(Chrome_WidgetWin|Mozilla)') { 10 } else { 1 }
+    for ($i = 0; $i -lt $attempts; $i++) {
+        if ($i -gt 0) { Start-Sleep -Milliseconds 200 }
+        try {
+            $element = [System.Windows.Automation.AutomationElement]::FocusedElement
+            if ($element) {
+                if ($element.Current.IsPassword) { return }
+                $box = Read-TextBox $element
+                if (-not [string]::IsNullOrWhiteSpace($box.Selected)) {
+                    return [pscustomobject]@{ Text = $box.Selected; Element = $element; Whole = $false; Ranges = $box.Ranges; CanReplace = ($box.Editable -and -not $isTerminal) }
+                }
+            }
+        } catch { }
+        if ($isTerminal) { return }
+        try { $boxes = @(Find-TextBoxes $Hwnd) } catch { $boxes = @() }
+        if ($boxes.Count -gt 0) { return $boxes }
+    }
+    $copied = Copy-SelectionFromApp
+    if (-not [string]::IsNullOrWhiteSpace($copied)) {
+        return [pscustomobject]@{ Text = $copied; Element = $null; Whole = $false; Ranges = @(); CanReplace = $true }
+    }
+}
+
+function Use-ExternalText {
+    param($Box, $Source, [string]$Mode)
+    if ($script:IsBusy) { return }
+    if ($Box.Text.Length -gt 20000) {
+        Set-Status -Text 'Too much text: select 20,000 letters or less' -Tone 'warn' -ResetAfterMs 5000
+        return
+    }
+    $script:UndoStack.Push([string]$script:PromptBox.Text)
+    $script:RedoStack.Clear()
+    $script:PromptBox.Text = $Box.Text.TrimEnd()
+    $script:PromptBox.CaretIndex = $script:PromptBox.Text.Length
+    $script:ExternalTarget = if ($Box.CanReplace) {
+        [pscustomobject]@{ Hwnd = $Source.Hwnd; Name = $Source.Name; Element = $Box.Element; Whole = $Box.Whole; Ranges = $Box.Ranges; Text = $Box.Text }
+    } else { $null }
+    Sync-ActionButtonUI
+    $script:ExternalSourceApp = $Source.Name
+    Start-Enhance -Mode $Mode
+    $script:ExternalSourceApp = ''
+}
+
+function Show-TextBoxMenu {
+    param($Boxes, $Source, [string]$Mode, $Button)
+    $menu = New-Menu
+    $title = New-Object System.Windows.Controls.MenuItem
+    $title.Header = "Which text in $($Source.Name)?"
+    $title.IsEnabled = $false
+    $menu.Items.Add($title) | Out-Null
+    $script:ExternalChoice = [pscustomobject]@{ Boxes = $Boxes; Source = $Source; Mode = $Mode; Menu = $menu }
+    for ($i = 0; $i -lt $Boxes.Count; $i++) {
+        $preview = ($Boxes[$i].Text -replace '\s+', ' ').Trim()
+        if ($preview.Length -gt 70) { $preview = $preview.Substring(0, 69) + '…' }
+        $label = New-Object System.Windows.Controls.TextBlock
+        $label.Text = $preview
+        $item = New-Object System.Windows.Controls.MenuItem
+        $item.Header = $label
+        $item.Tag = $i
+        [System.Windows.Automation.AutomationProperties]::SetName($item, $preview)
+        $item.Add_Click({
+            param($s, $e)
+            $choice = $script:ExternalChoice
+            Use-ExternalText -Box $choice.Boxes[[int]$s.Tag] -Source $choice.Source -Mode $choice.Mode
+        })
+        $menu.Items.Add($item) | Out-Null
+    }
+    $menu.PlacementTarget = $Button
+    $menu.Placement = 'Top'
+    $menu.IsOpen = $true
+}
+
+function Start-ExternalAction {
+    param([string]$Mode, $Button)
+    if ($script:IsBusy) { return }
+    if (-not (Get-ActiveModel)) { Open-ModelModal -IsFirstLaunch | Out-Null; return }
+
+    $source = Get-SourceApp
+    if (-not $source) {
+        Set-Status -Text 'No other app window is open' -Tone 'warn' -ResetAfterMs 3000
+        return
+    }
+
+    $boxes = @()
+    try {
+        if (Enter-App $source.Hwnd) { $boxes = @(Read-ForegroundText $source.Hwnd) }
+    } finally {
+        $script:Window.Activate() | Out-Null
+    }
+
+    if ($boxes.Count -eq 0) {
+        Set-Status -Text "Select some text first in $($source.Name)" -Tone 'warn' -ResetAfterMs 5000
+    } elseif ($boxes.Count -eq 1) {
+        Use-ExternalText -Box $boxes[0] -Source $source -Mode $Mode
+    } else {
+        Show-TextBoxMenu -Boxes $boxes -Source $source -Mode $Mode -Button $Button
+    }
+}
+
+# Selects the original text again. Returns $false when it is no longer there, so nothing else gets overwritten.
+function Select-ExternalTarget {
+    param($Target)
+    if (-not $Target.Element) { return (Test-SameText (Copy-SelectionFromApp) $Target.Text) }
+    $Target.Element.SetFocus()
+    Start-Sleep -Milliseconds 100
+    if (-not $Target.Element.Current.HasKeyboardFocus) { return $false }
+    $box = Read-TextBox $Target.Element
+
+    if (-not $Target.Whole) {
+        if (Test-SameText $box.Selected $Target.Text) { return $true }
+        try { $Target.Ranges[0].Select() } catch { return $false }
+        Start-Sleep -Milliseconds 100
+        return (Test-SameText (Read-TextBox $Target.Element).Selected $Target.Text)
+    }
+
+    # An empty box, for example after sending a chat message, has nothing to lose
+    if ([string]::IsNullOrWhiteSpace($box.All)) { return $true }
+    if (-not (Test-SameText $box.All $Target.Text)) { return $false }
+    [System.Windows.Forms.SendKeys]::SendWait('^a')
+    Start-Sleep -Milliseconds 100
+    if (-not $box.TextPattern) { return $true }
+    if (Test-SameText (Read-TextBox $Target.Element).Selected $Target.Text) { return $true }
+    # Some boxes ignore Ctrl+A
+    try { $box.TextPattern.DocumentRange.Select() } catch { return $false }
+    Start-Sleep -Milliseconds 100
+    return (Test-SameText (Read-TextBox $Target.Element).Selected $Target.Text)
+}
+
+function Send-TextToApp {
+    $target = $script:ExternalTarget
+    if ($script:IsBusy -or -not $target) { return }
+    $text = [string]$script:PromptBox.Text
+    if ([string]::IsNullOrWhiteSpace($text)) { Set-Status -Text 'Nothing to copy back' -Tone 'warn' -ResetAfterMs 1800; return }
+
+    $pasted = $false
+    $problem = "Could not reach $($target.Name). Use Copy instead."
+    try {
+        if (Enter-App $target.Hwnd) {
+            if (-not (Select-ExternalTarget $target)) {
+                $problem = 'The original text changed. Use Copy instead.'
+            } else {
+                $backup = Get-ClipboardBackup
+                if ($backup) {
+                    try {
+                        [System.Windows.Forms.Clipboard]::SetText($text)
+                        [System.Windows.Forms.SendKeys]::SendWait('^v')
+                        $pasted = $true
+                        # The app reads the clipboard in its own time
+                        Start-Sleep -Milliseconds 500
+                    } finally { Restore-Clipboard $backup }
+                }
+            }
+        }
+    } catch { }
+    if (-not $pasted) {
+        $script:Window.Activate() | Out-Null
+        Set-Status -Text $problem -Tone 'warn' -ResetAfterMs 5000
+        return
+    }
+
+    $arrived = $true
+    if ($target.Element) {
+        try {
+            $box = Read-TextBox $target.Element
+            $arrived = ($box.All -replace '\s', '').Contains(($text -replace '\s', ''))
+            # Lets a later, improved version replace this one
+            if ($target.Whole) { $target.Text = $box.All }
+        } catch { $arrived = $false }
+    }
+    if ($arrived) { Set-Status -Text "Placed in $($target.Name)" -Tone 'ok' -ResetAfterMs 2800 }
+    else { Set-Status -Text "Pasted. Please check $($target.Name)" -Tone 'warn' -ResetAfterMs 5000 }
 }
 
 function Copy-PromptBox {
@@ -2673,7 +3979,112 @@ function New-TrayIcon {
     return [System.Drawing.Icon]::FromHandle($bmp.GetHicon())
 }
 
+# Work area of the screen the window is on, in WPF units
+function Get-ScreenArea {
+    $hwnd = (New-Object System.Windows.Interop.WindowInteropHelper($script:Window)).Handle
+    $area = [System.Windows.Forms.Screen]::FromHandle($hwnd).WorkingArea
+    $toWpf = [System.Windows.PresentationSource]::FromVisual($script:Window).CompositionTarget.TransformFromDevice
+    return New-Object System.Windows.Rect(
+        $toWpf.Transform((New-Object System.Windows.Point($area.Left, $area.Top))),
+        $toWpf.Transform((New-Object System.Windows.Point($area.Right, $area.Bottom))))
+}
+
+function Get-NearestSide {
+    $area = Get-ScreenArea
+    if ($script:Window.Left + $script:Window.ActualWidth / 2 -lt $area.Left + $area.Width / 2) { return 'left' }
+    return 'right'
+}
+
+function Sync-SideUI {
+    $script:SideHideLabel.Text = if ((Get-NearestSide) -eq 'left') { '‹ Hide' } else { 'Hide ›' }
+}
+
+# Animates one property, then leaves the final value in place and runs the next step
+function Start-Slide {
+    param($Target, $Property, [double]$To, [scriptblock]$Next)
+    $ms = if ([System.Windows.SystemParameters]::ClientAreaAnimation) { 170 } else { 1 }
+    $slide = New-Object System.Windows.Media.Animation.DoubleAnimation($To, [TimeSpan]::FromMilliseconds($ms))
+    $slide.EasingFunction = New-Object System.Windows.Media.Animation.CubicEase
+    $script:SlideStep = @{ Target = $Target; Property = $Property; To = $To; Next = $Next }
+    $slide.Add_Completed({
+        $step = $script:SlideStep
+        $step.Target.BeginAnimation($step.Property, $null)
+        $step.Target.SetValue($step.Property, $step.To)
+        & $step.Next
+    })
+    $Target.BeginAnimation($Property, $slide)
+}
+
+function Move-SideTab {
+    param([double]$Top)
+    $area = $script:SideReturn.Area
+    $script:Window.Top = [math]::Max($area.Top, [math]::Min($area.Bottom - $script:Window.Height, $Top))
+}
+
+function Sync-TabPinUI {
+    $pinned = [bool]$script:Config.tabPinned
+    $state = if ($pinned) { 'Tab is locked in place. Click to unlock.' } else { 'Tab can be dragged up and down. Click to lock.' }
+    Set-PartDefault 'TabPinBtn' 'Text' $(if ($pinned) { 'Good' } else { 'Bad' })
+    $script:TabPinBtn.ToolTip = $state
+    [System.Windows.Automation.AutomationProperties]::SetName($script:TabPinBtn, $state)
+}
+
+# The panel slides within its own window, so it never shows up on a second screen next to this one
+function Hide-ToSide {
+    if ($script:SideState -ne 'open') { return }
+    $script:SideState = 'moving'
+    $side = Get-NearestSide
+    $area = Get-ScreenArea
+    $width = $script:Window.ActualWidth
+    $script:SideReturn = @{
+        Side = $side; Area = $area; Left = $script:Window.Left; Top = $script:Window.Top
+        Width = $script:Window.Width; Height = $script:Window.Height; MinWidth = $script:Window.MinWidth; MinHeight = $script:Window.MinHeight
+        EdgeLeft = if ($side -eq 'left') { $area.Left } else { $area.Right - $width }
+        Offset = if ($side -eq 'left') { -$width } else { $width }
+    }
+    Start-Slide $script:Window ([System.Windows.Window]::LeftProperty) $script:SideReturn.EdgeLeft {
+        Start-Slide $script:MainPanelSlide ([System.Windows.Media.TranslateTransform]::XProperty) $script:SideReturn.Offset {
+            $r = $script:SideReturn
+            $isLeft = $r.Side -eq 'left'
+            $script:MainPanel.Visibility = 'Collapsed'
+            $script:Window.MinWidth = 0; $script:Window.MinHeight = 0
+            $script:Window.Width = 30; $script:Window.Height = 122
+            $script:Window.Left = if ($isLeft) { $r.Area.Left } else { $r.Area.Right - 30 }
+            Move-SideTab $(if ($null -ne $script:Config.tabTop) { $script:Config.tabTop } else { $r.Top + ($r.Height - 122) / 2 })
+            $script:EdgeTabArrow.Text = if ($isLeft) { '›' } else { '‹' }
+            $script:EdgePanel.Visibility = 'Visible'
+            $script:EdgeTab.ApplyTemplate() | Out-Null
+            $script:EdgeTab.Template.FindName('Bd', $script:EdgeTab).CornerRadius = if ($isLeft) {
+                New-Object System.Windows.CornerRadius(0, 10, 10, 0) } else { New-Object System.Windows.CornerRadius(10, 0, 0, 10) }
+            # The tab has to stay reachable, even when the window is not pinned
+            $script:Window.Topmost = $true
+            $script:SideState = 'hidden'
+        }
+    }
+}
+
+function Show-FromSide {
+    if ($script:SideState -ne 'hidden') { return }
+    $script:SideState = 'moving'
+    $r = $script:SideReturn
+    $script:EdgePanel.Visibility = 'Collapsed'
+    $script:Window.Left = $r.EdgeLeft; $script:Window.Top = $r.Top
+    $script:Window.Width = $r.Width; $script:Window.Height = $r.Height
+    $script:Window.MinWidth = $r.MinWidth; $script:Window.MinHeight = $r.MinHeight
+    $script:MainPanel.Visibility = 'Visible'
+    Start-Slide $script:MainPanelSlide ([System.Windows.Media.TranslateTransform]::XProperty) 0 {
+        Start-Slide $script:Window ([System.Windows.Window]::LeftProperty) $script:SideReturn.Left {
+            $script:SideState = 'open'
+            Sync-PinUI
+            Sync-SideUI
+            $script:Window.Activate() | Out-Null
+            $script:PromptBox.Focus() | Out-Null
+        }
+    }
+}
+
 function Toggle-MainWindow {
+    if ($script:SideState -eq 'hidden' -and $script:Window.WindowState -ne [System.Windows.WindowState]::Minimized) { Show-FromSide; return }
     if ($script:Window.IsVisible -and $script:Window.WindowState -ne [System.Windows.WindowState]::Minimized) {
         $script:Window.WindowState = [System.Windows.WindowState]::Minimized
     } else {
@@ -2691,9 +4102,11 @@ $script:NotifyIcon.Text = 'Master Prompter (Ctrl+Alt+P)'
 $script:NotifyIcon.Visible = $true
 
 $trayMenu = New-Object System.Windows.Forms.ContextMenuStrip
-$miToggle = $trayMenu.Items.Add('Show / Hide Composer (Ctrl+Alt+P)')
-$miModels = $trayMenu.Items.Add('Manage Saved Models...')
-$miCats = $trayMenu.Items.Add('Manage Categories...')
+$miToggle = $trayMenu.Items.Add('Show or hide (Ctrl+Alt+P)')
+$miModels = $trayMenu.Items.Add('Models and API keys...')
+$miCats = $trayMenu.Items.Add('Categories...')
+$miTheme = $trayMenu.Items.Add('Theme and colors...')
+$miTheme.Add_Click({ Open-ThemeWindow })
 $trayMenu.Items.Add('-') | Out-Null
 $miExit = $trayMenu.Items.Add('Exit')
 $miToggle.Add_Click({ Toggle-MainWindow })
@@ -2754,7 +4167,7 @@ $script:ModelCombo.Add_SelectionChanged({
         Save-Config
         $am = Get-ActiveModel
         if ($am) {
-            Set-Status -Text "Active: $($am.displayName) (temp $($am.settings.temperature))" -Tone 'default' -ResetAfterMs 1800
+            Set-Status -Text "Active: $($am.displayName) " -Tone 'default' -ResetAfterMs 1800
         }
         Sync-ActionButtonUI
     }
@@ -2777,22 +4190,36 @@ $script:PromptBox.Add_TextChanged({
     $dt.Start()
 })
 
+$script:PromptBox.Add_Loaded({
+    $script:PromptBox.ApplyTemplate()
+    $part = $script:PromptBox.Template.FindName('PART_ContentHost', $script:PromptBox)
+    if ($part -is [System.Windows.Controls.ScrollViewer]) {
+        $script:PromptScrollViewer = $part
+    } elseif ($part) {
+        $script:PromptScrollViewer = Find-DescendantScrollViewer $part
+    }
+})
+
+$script:PromptBox.Add_PreviewMouseWheel({
+    param($s, $e)
+    if (-not $script:PromptScrollViewer -or $script:PromptScrollViewer.ScrollableHeight -le 0) { return }
+    $e.Handled = $true
+    $wheelLines = [System.Windows.SystemParameters]::WheelScrollLines
+    if ($wheelLines -le 0) { $wheelLines = 8 }
+    $wheelLines = [math]::Min(8, [math]::Max(1, $wheelLines))
+    $baseOffset = if ($script:PromptScrollTimer -and $script:PromptScrollTimer.IsEnabled) { $script:PromptScrollTarget } else { $script:PromptScrollViewer.VerticalOffset }
+    $distance = ([math]::Abs([double]$e.Delta) / 120.0) * $wheelLines * 18.0
+    if ($e.Delta -gt 0) { $baseOffset -= $distance } else { $baseOffset += $distance }
+    $script:PromptScrollTarget = [math]::Max(0, [math]::Min($script:PromptScrollViewer.ScrollableHeight, $baseOffset))
+    Start-SmoothPromptScroll
+})
+
 $script:PromptBox.Add_PreviewKeyDown({
     param($s, $e)
     $mods = [System.Windows.Input.Keyboard]::Modifiers
     if ($e.Key -eq [System.Windows.Input.Key]::Enter -and ($mods -band [System.Windows.Input.ModifierKeys]::Control)) {
         $e.Handled = $true
         Start-Enhance
-    }
-    elseif ($e.Key -eq [System.Windows.Input.Key]::Delete -and $mods -eq [System.Windows.Input.ModifierKeys]::None) {
-        if (-not $script:PromptBox.IsReadOnly -and -not [string]::IsNullOrEmpty($script:PromptBox.Text)) {
-            $e.Handled = $true
-            $script:UndoStack.Push($script:PromptBox.Text)
-            $script:UndoBtn.IsEnabled = $true
-            $script:PromptBox.Clear()
-            Save-DraftText
-            Set-Status -Text 'Cleared (↩ to undo)' -Tone 'ok' -ResetAfterMs 1800
-        }
     }
 })
 
@@ -2801,6 +4228,7 @@ $script:HeaderBar.Add_MouseLeftButtonDown({
     $script:Config.window.left = [math]::Round($script:Window.Left, 0)
     $script:Config.window.top = [math]::Round($script:Window.Top, 0)
     Save-Config
+    Sync-SideUI
 })
 
 $script:ResizeThumb.Add_DragDelta({
@@ -2823,7 +4251,7 @@ $script:Window.Add_SizeChanged({
     if ($script:SnowEnabled) { Update-SnowClip }
 })
 
-$script:SnowToggleBtn.Add_Click({
+function Switch-Snow {
     $script:SnowEnabled = -not $script:SnowEnabled
     $script:Config.snowEnabled = $script:SnowEnabled
     Save-Config
@@ -2833,28 +4261,104 @@ $script:SnowToggleBtn.Add_Click({
     } else {
         Set-Status -Text 'Snow off' -Tone 'default' -ResetAfterMs 1200
     }
-})
+}
+$script:SnowToggleBtn.Add_Click({ Switch-Snow })
 
-$script:AssistToggleBtn.Add_Click({
+# The window grows for the Assist panel, so the text keeps its space
+function Switch-Assist {
     $script:AssistVisible = -not $script:AssistVisible
+    $change = if ($script:AssistVisible) { 94 } else { -94 }
+    $script:Window.Height = [math]::Max($script:Window.MinHeight, $script:Window.Height + $change)
+    # Near the bottom of the screen the window moves up, so its buttons stay visible
+    $area = Get-ScreenArea
+    $script:Window.Top = [math]::Max($area.Top, [math]::Min($script:Window.Top, $area.Bottom - $script:Window.Height))
+    $script:Config.window.height = [math]::Round($script:Window.Height, 0)
     $script:Config.assistVisible = $script:AssistVisible
     Save-Config
     Sync-AssistUI
     if ($script:AssistVisible) { Update-SuggestionPanel }
-})
-$script:DismissAssistBtn.Add_Click({
-    $script:AssistVisible = $false
-    $script:Config.assistVisible = $false
+}
+$script:AssistToggleBtn.Add_Click({ Switch-Assist })
+$script:DismissAssistBtn.Add_Click({ Switch-Assist })
+$script:SideHideBtn.Add_Click({ Hide-ToSide })
+$script:EdgeTab.Add_Click({ Show-FromSide })
+$script:TabPinBtn.Add_Click({
+    $script:Config.tabPinned = -not [bool]$script:Config.tabPinned
     Save-Config
-    Sync-AssistUI
+    Sync-TabPinUI
+})
+
+# Dragging moves the tab along the edge; a press without movement still counts as a click
+$script:EdgeTab.Add_PreviewMouseLeftButtonDown({
+    $script:TabDrag = @{ StartY = [System.Windows.Forms.Cursor]::Position.Y; StartTop = $script:Window.Top; Moved = $false }
+})
+$script:EdgeTab.Add_PreviewMouseMove({
+    param($s, $e)
+    $drag = $script:TabDrag
+    if (-not $drag -or $e.LeftButton -ne 'Pressed') { return }
+    $pixels = [System.Windows.Forms.Cursor]::Position.Y - $drag.StartY
+    if (-not $drag.Moved -and [math]::Abs($pixels) -lt 5) { return }
+    $drag.Moved = $true
+    if ($script:Config.tabPinned) { return }
+    $scale = [System.Windows.PresentationSource]::FromVisual($script:Window).CompositionTarget.TransformFromDevice.M22
+    Move-SideTab ($drag.StartTop + $pixels * $scale)
+})
+$script:EdgeTab.Add_PreviewMouseLeftButtonUp({
+    param($s, $e)
+    $moved = $script:TabDrag -and $script:TabDrag.Moved
+    $script:TabDrag = $null
+    if (-not $moved) { return }
+    $e.Handled = $true
+    $script:EdgeTab.ReleaseMouseCapture()
+    if ($script:Config.tabPinned) { return }
+    $script:Config.tabTop = [math]::Round($script:Window.Top, 0)
+    Save-Config
 })
 $script:ReanalyzeBtn.Add_Click({ Update-SuggestionPanel; Set-Status -Text 'Intent updated' -Tone 'ok' -ResetAfterMs 1200 })
 
-$script:PinBtn.Add_Click({ $script:Config.pinned = -not [bool]$script:Config.pinned; Sync-PinUI; Save-Config })
+function Switch-Pin { $script:Config.pinned = -not [bool]$script:Config.pinned; Sync-PinUI; Save-Config }
+$script:PinBtn.Add_Click({ Switch-Pin })
 $script:NewModelBtn.Add_Click({ Open-ModelModal | Out-Null })
-$script:ManageModelsBtn.Add_Click({ Open-ManageModelsModal })
+$script:ManageModelsBtn.Add_Click({ Open-SettingsMenu })
+
+# While picking, a click chooses a part instead of pressing it
+$script:Window.Add_PreviewMouseMove({
+    param($s, $e)
+    if (-not $script:PickMode) { return }
+    $part = Find-PartAt $e.GetPosition($script:Window)
+    $script:PickOutline.Visibility = if ($part) { 'Visible' } else { 'Collapsed' }
+    if (-not $part) { return }
+    $script:PickOutline.Margin = New-Object System.Windows.Thickness($part.Area.X, $part.Area.Y, 0, 0)
+    $script:PickOutline.Width = $part.Area.Width
+    $script:PickOutline.Height = $part.Area.Height
+})
+$script:Window.Add_PreviewMouseLeftButtonDown({
+    param($s, $e)
+    if (-not $script:PickMode) { return }
+    $e.Handled = $true
+    $part = Find-PartAt $e.GetPosition($script:Window)
+    if (-not $part) { return }
+    Set-PickMode $false
+    Select-Part $part.Name $script:ThemeUI.Kind
+    $script:ThemeUI.Window.Activate() | Out-Null
+})
+$script:Window.Add_PreviewKeyDown({ param($s, $e); if ($e.Key -eq 'Escape' -and $script:PickMode) { Set-PickMode $false; $e.Handled = $true } })
 $script:EnhanceBtn.Add_Click({ Start-Enhance })
+$script:RephraseBtn.Add_Click({ Start-Enhance -Mode 'rephrase' })
+$script:ExternalRephraseBtn.Add_Click({ Start-ExternalAction -Mode 'external-rephrase' -Button $script:ExternalRephraseBtn })
+$script:ExternalEnhanceBtn.Add_Click({ Start-ExternalAction -Mode 'external-enhance' -Button $script:ExternalEnhanceBtn })
+$script:PutBackBtn.Add_Click({ Send-TextToApp })
+foreach ($button in $script:ExternalRephraseBtn, $script:ExternalEnhanceBtn) {
+    $button.Add_ToolTipOpening({
+        param($s, $e)
+        $source = Get-SourceApp
+        $action = if ($s -eq $script:ExternalEnhanceBtn) { 'Runs Master Prompter on' } else { 'Rephrases' }
+        $s.ToolTip = if ($source) { "$action the text in $($source.Name). No copying needed." } else { 'Open another app with some text first.' }
+    })
+}
+$script:ClearBtn.Add_Click({ Clear-AllPromptText })
 $script:UndoBtn.Add_Click({ Undo-LastEnhance })
+$script:RedoBtn.Add_Click({ Redo-LastChange })
 $script:CopyBtn.Add_Click({ Copy-PromptBox })
 $script:HideBtn.Add_Click({
     $script:Window.WindowState = [System.Windows.WindowState]::Minimized
@@ -2887,7 +4391,8 @@ $script:PollTimer.Add_Tick({
                 $errMsg = 'Model returned empty output.'
             }
         } catch {
-            $errMsg = $_.Exception.Message
+            # The reason itself, without PowerShell's "Exception calling EndInvoke" around it
+            $errMsg = $_.Exception.GetBaseException().Message
         } finally {
             Dispose-CurrentJob
             $script:IsBusy = $false
@@ -2897,13 +4402,28 @@ $script:PollTimer.Add_Tick({
         }
 
         if ($errMsg) {
+            # Nothing changed, so there is nothing to undo
+            if ($script:EnhanceMode -notlike 'external-*' -and $script:UndoStack.Count -gt 0) { $script:UndoStack.Pop() | Out-Null; Sync-ActionButtonUI }
             Set-Status -Text $errMsg -Tone 'error' -ResetAfterMs 5500
         } elseif ($enhanced) {
             $script:PromptBox.Text = $enhanced
-            $script:PromptBox.CaretIndex = $enhanced.Length
+            $caretIndex = [math]::Min([math]::Max(0, [int]$script:EnhanceCaretIndex), $enhanced.Length)
+            $script:PromptBox.CaretIndex = $caretIndex
+            if ($script:EnhanceSelectionLength -gt 0) {
+                $selectionStart = [math]::Min([math]::Max(0, [int]$script:EnhanceSelectionStart), $enhanced.Length)
+                $selectionLength = [math]::Min([int]$script:EnhanceSelectionLength, $enhanced.Length - $selectionStart)
+                $script:PromptBox.Select($selectionStart, $selectionLength)
+            }
             $script:PromptBox.Focus() | Out-Null
             Save-DraftText
-            Set-Status -Text 'Enhanced — nothing sent (↩ to undo)' -Tone 'ok' -ResetAfterMs 2800
+            $doneText = switch ($script:EnhanceMode) {
+                'rephrase' { 'Rephrased — original available via Undo' }
+                { $_ -like 'external-*' } { 'Ready — use Copy Back to App' }
+                default { 'Enhanced — nothing sent (↩ to undo)' }
+            }
+            Set-Status -Text $doneText -Tone 'ok' -ResetAfterMs 2800
+            # Respects the Windows setting that turns animations off
+            if ([System.Windows.SystemParameters]::ClientAreaAnimation) { Show-DoneGlow }
         }
     }
 })
@@ -2921,27 +4441,32 @@ $script:Window.Add_SourceInitialized({
         }
         return [IntPtr]::Zero
     })
-    [MasterPrompterNative.Win32]::RegisterHotKey(
+    $registered = [MasterPrompterNative.Win32]::RegisterHotKey(
         $script:MainHwnd,
         $script:HotKeyId,
         ([MasterPrompterNative.Win32]::MOD_CONTROL -bor [MasterPrompterNative.Win32]::MOD_ALT -bor [MasterPrompterNative.Win32]::MOD_NOREPEAT),
         [MasterPrompterNative.Win32]::VK_P
-    ) | Out-Null
+    )
+    if (-not $registered -and -not $script:BootWarning) { $script:BootWarning = 'Ctrl+Alt+P is used by another program, so it will not work here.' }
 })
 
 $script:Window.Add_Loaded({
     Load-DraftText
     $script:PollTimer.Start()
     Sync-ActionButtonUI
+    Sync-SideUI
+    Sync-TabPinUI
     Update-SuggestionPanel
     Sync-SnowUI
     $script:PromptBox.Focus() | Out-Null
+    $script:Started = $true
     if ($script:BootWarning) {
         Set-Status -Text $script:BootWarning -Tone 'warn' -ResetAfterMs 4200
     }
     if (@($script:Config.models).Count -eq 0) {
         Open-ModelModal -IsFirstLaunch | Out-Null
     }
+    $script:Window.Dispatcher.BeginInvoke([Action]{ Show-TaskbarQuestion }, [System.Windows.Threading.DispatcherPriority]::ApplicationIdle) | Out-Null
 })
 
 $script:Window.Add_Closed({

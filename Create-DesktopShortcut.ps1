@@ -10,7 +10,7 @@ $sc.TargetPath = 'wscript.exe'
 $sc.Arguments = "`"$vbs`""
 $sc.WorkingDirectory = $appDir
 $sc.Description = 'Master Prompter - floating AI prompt enhancer bar'
-$sc.IconLocation = 'shell32.dll,220'
+$sc.IconLocation = (Join-Path $appDir 'MasterPrompter.ico')
 $sc.Save()
 
 Write-Host "Shortcut created: $lnkPath" -ForegroundColor Green

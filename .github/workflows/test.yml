@@ -1,0 +1,45 @@
+name: Test
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Turn on Windows animations, which are off on this server
+        shell: powershell
+        run: |
+          $user32 = Add-Type -Name User32 -Namespace Test -PassThru -MemberDefinition '[DllImport("user32.dll")] public static extern bool SystemParametersInfo(uint action, uint param, IntPtr value, uint flags);'
+          if (-not $user32::SystemParametersInfo(0x1043, 0, [IntPtr]1, 0)) { throw 'Could not turn on animations.' }
+      - name: Run app checks in Windows PowerShell 5.1
+        shell: cmd
+        run: powershell -NoProfile -STA -ExecutionPolicy Bypass -File tests\Test-App.ps1 -ScreenshotDir screenshots
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screenshots
+          path: screenshots
+          if-no-files-found: ignore
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the exe
+        shell: powershell
+        run: |
+          Set-PSRepository PSGallery -InstallationPolicy Trusted
+          '' | powershell -NoProfile -ExecutionPolicy Bypass -File Build-Exe.ps1
+          if (-not (Test-Path MasterPrompter.exe)) { throw 'No exe was built.' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MasterPrompter-test-build
+          path: MasterPrompter.exe
+      - name: Start the exe and answer its taskbar question
+        shell: cmd
+        run: powershell -NoProfile -STA -ExecutionPolicy Bypass -File tests\Test-Exe.ps1

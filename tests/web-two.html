@@ -1,0 +1,10 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Source web-two</title>
+<textarea aria-label="First">first box</textarea>
+<div role="textbox" aria-label="Second" contenteditable="true"><p>second box</p></div>
+<script>
+const boxes = [...document.querySelectorAll('[role=textbox], textarea')];
+document.addEventListener('input', () => { document.title = 'Source web-two: ' + boxes.map(b => (b.value ?? b.innerText).replace(/\s+/g, ' ').trim()).join(' / '); });
+boxes[0].focus();
+</script>

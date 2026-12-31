@@ -38,7 +38,7 @@ The build script installs the `ps2exe` PowerShell module for the current user if
 
 ## Interface updates
 
-The window is small by default. **Hide** slides it to the nearest side of the screen, where a blue tab stays visible. Click the tab, or press `Ctrl+Alt+P`, to bring it back. **Assist** opens the suggestions.
+The window is small by default. **Hide** slides it to the nearest side of the screen, where a blue tab stays visible. Click the tab, or press `Ctrl+Alt+P`, to bring it back. Drag the tab to move it up or down the edge; the **Pin** under it locks it in place (green) or unlocks it (red). **Assist** opens the suggestions.
 
 The WPF desktop interface now has a more compact navy and indigo layout, rounded controls, and animated hover and press feedback. The decorative “Prompt Studio” label is removed. The prompt editor uses eased scrolling, and the Assist panel fades and scales as it opens or closes.
 

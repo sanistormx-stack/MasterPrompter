@@ -49,6 +49,14 @@ function Save-Screenshot([string]$Name) {
     $file = [System.IO.File]::Create((Join-Path (Resolve-Path $ScreenshotDir) "$Name.png"))
     try { $encoder.Save($file) } finally { $file.Close() }
 }
+# Real mouse input: press on the tab, move by $Pixels and release
+function Move-Mouse([int]$Pixels) {
+    $start = $script:EdgeTab.PointToScreen((New-Object System.Windows.Point(15, 40)))
+    $mouse::SetCursorPos($start.X, $start.Y) | Out-Null; Wait-Ui 100
+    $mouse::mouse_event(2, 0, 0, 0, [IntPtr]::Zero); Wait-Ui 100
+    for ($i = 1; $i -le 5; $i++) { $mouse::SetCursorPos($start.X, $start.Y + $Pixels * $i / 5) | Out-Null; Wait-Ui 50 }
+    $mouse::mouse_event(4, 0, 0, 0, [IntPtr]::Zero); Wait-Ui 700
+}
 function Get-SourceTitle { [MasterPrompterNative.Win32]::WindowTitle([MasterPrompterNative.Win32]::FindSourceWindow([uint32]$PID)) }
 # Opens another program, runs the test against it and closes it again
 function Use-SourceApp([string]$Kind, [scriptblock]$Test) {
@@ -170,6 +178,30 @@ try {
         Check "comes back from the $side to the same place and size" (($now -join ' ') -eq ($place -join ' ') -and $script:MainPanel.IsVisible)
         Check "pin setting is kept after the $side" (-not $script:Window.Topmost)
     }
+
+    # Moving the side tab
+    $mouse = Add-Type -Name Mouse -Namespace Test -PassThru -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y); [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint x, uint y, uint data, IntPtr extra);'
+    Hide-ToSide; Wait-Ui 700
+    $top = $script:Window.Top
+    Move-Mouse 80
+    Check 'tab can be dragged' ([math]::Abs($script:Window.Top - $top - 80) -le 2)
+    Check 'dragging does not open the window' ($script:SideState -eq 'hidden')
+    Move-Mouse 5000
+    Check 'tab stops at the end of the edge' ([math]::Abs($script:Window.Top + $script:Window.Height - $area.Bottom) -lt 1)
+    Move-Mouse -200
+    $top = $script:Window.Top
+    Save-Screenshot 'tab-unlocked'
+    $script:TabPinBtn.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent)))
+    Save-Screenshot 'tab-locked'
+    Move-Mouse -20
+    Check 'pinned tab does not move' ($script:Window.Top -eq $top)
+    if ($script:SideState -eq 'hidden') { Move-Mouse 0 }
+    Check 'click opens the window' ($script:SideState -eq 'open')
+    Hide-ToSide; Wait-Ui 700
+    Check 'tab returns to where it was dragged' ($script:Window.Top -eq $top)
+    $saved = Load-Config
+    Check 'tab position and pin are saved' ($saved.tabTop -eq $top -and $saved.tabPinned)
+    Show-FromSide; Wait-Ui 700
 
     # Layout and pin button
     foreach ($size in @(440, 330), @(460, 380)) {

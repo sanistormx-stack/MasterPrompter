@@ -174,6 +174,7 @@ $script:ExternalChoice = $null
 $script:SideState = 'open'
 $script:SideReturn = $null
 $script:SlideStep = $null
+$script:TabDrag = $null
 
 # Active modal UI registries (kept on $script: so PS 5.1 event handlers never lose scope)
 $script:ModelModalUI = $null
@@ -436,6 +437,8 @@ function Get-DefaultConfig {
         pinned           = $true
         assistVisible    = $false
         compactLayout    = $true
+        tabPinned        = $false
+        tabTop           = $null
         snowEnabled      = $false
         window           = [ordered]@{
             left   = $null
@@ -467,6 +470,8 @@ function Load-Config {
             if ($loaded.PSObject.Properties['activeModelId']) { $cfg.activeModelId = if ($loaded.activeModelId) { [string]$loaded.activeModelId } else { $null } }
             if ($loaded.PSObject.Properties['activeCategoryId'] -and $loaded.activeCategoryId) { $cfg.activeCategoryId = [string]$loaded.activeCategoryId }
             if ($loaded.PSObject.Properties['pinned'] -and $null -ne $loaded.pinned) { $cfg.pinned = [bool]$loaded.pinned }
+            if ($loaded.PSObject.Properties['tabPinned']) { $cfg.tabPinned = [bool]$loaded.tabPinned }
+            if ($loaded.PSObject.Properties['tabTop'] -and $null -ne $loaded.tabTop) { $cfg.tabTop = [double]$loaded.tabTop }
             # Sizes saved before the compact layout are too large for it
             $isCompact = [bool]$loaded.PSObject.Properties['compactLayout']
             if ($isCompact -and $loaded.PSObject.Properties['assistVisible'] -and $null -ne $loaded.assistVisible) { $cfg.assistVisible = [bool]$loaded.assistVisible }
@@ -1551,12 +1556,17 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
     </Window.Resources>
 
     <Grid ClipToBounds="True">
-    <Button x:Name="EdgeTab" Style="{StaticResource EdgeTabStyle}" Visibility="Collapsed" AutomationProperties.Name="Show Master Prompter">
-        <StackPanel>
-            <TextBlock x:Name="EdgeTabArrow" Text="‹" FontSize="22" FontWeight="Bold" HorizontalAlignment="Center" Margin="0,-6,0,4"/>
-            <TextBlock Text="M" FontSize="15" FontWeight="Bold" HorizontalAlignment="Center"/>
-        </StackPanel>
-    </Button>
+    <DockPanel x:Name="EdgePanel" Visibility="Collapsed">
+        <Button x:Name="TabPinBtn" DockPanel.Dock="Bottom" Style="{StaticResource GhostIconBtn}" Background="#F6111621" Height="24" Margin="0,2,0,0" Padding="0">
+            <TextBlock Text="Pin" FontSize="11" FontWeight="SemiBold"/>
+        </Button>
+        <Button x:Name="EdgeTab" Style="{StaticResource EdgeTabStyle}" AutomationProperties.Name="Show Master Prompter">
+            <StackPanel>
+                <TextBlock x:Name="EdgeTabArrow" Text="‹" FontSize="22" FontWeight="Bold" HorizontalAlignment="Center" Margin="0,-6,0,4"/>
+                <TextBlock Text="M" FontSize="15" FontWeight="Bold" HorizontalAlignment="Center"/>
+            </StackPanel>
+        </Button>
+    </DockPanel>
     <Grid x:Name="MainPanel" Margin="12">
         <Grid.RenderTransform><TranslateTransform x:Name="MainPanelSlide"/></Grid.RenderTransform>
         <Border x:Name="CardBorder" Background="#F6111621" BorderBrush="#2A3446" BorderThickness="1" CornerRadius="14">
@@ -1828,7 +1838,9 @@ $script:RedoBtn = $script:Window.FindName('RedoBtn')
 $script:CopyBtn = $script:Window.FindName('CopyBtn')
 $script:MainPanel = $script:Window.FindName('MainPanel')
 $script:MainPanelSlide = $script:Window.FindName('MainPanelSlide')
+$script:EdgePanel = $script:Window.FindName('EdgePanel')
 $script:EdgeTab = $script:Window.FindName('EdgeTab')
+$script:TabPinBtn = $script:Window.FindName('TabPinBtn')
 $script:EdgeTabArrow = $script:Window.FindName('EdgeTabArrow')
 $script:SideHideBtn = $script:Window.FindName('SideHideBtn')
 $script:SideHideLabel = $script:Window.FindName('SideHideLabel')
@@ -3502,6 +3514,21 @@ function Start-Slide {
     $Target.BeginAnimation($Property, $slide)
 }
 
+function Move-SideTab {
+    param([double]$Top)
+    $area = $script:SideReturn.Area
+    $script:Window.Top = [math]::Max($area.Top, [math]::Min($area.Bottom - $script:Window.Height, $Top))
+}
+
+function Sync-TabPinUI {
+    $pinned = [bool]$script:Config.tabPinned
+    $color = if ($pinned) { '#59D6A0' } else { '#F87171' }
+    $state = if ($pinned) { 'Tab is locked in place. Click to unlock.' } else { 'Tab can be dragged up and down. Click to lock.' }
+    $script:TabPinBtn.Foreground = (New-Object System.Windows.Media.BrushConverter).ConvertFromString($color)
+    $script:TabPinBtn.ToolTip = $state
+    [System.Windows.Automation.AutomationProperties]::SetName($script:TabPinBtn, $state)
+}
+
 # The panel slides within its own window, so it never shows up on a second screen next to this one
 function Hide-ToSide {
     if ($script:SideState -ne 'open') { return }
@@ -3521,11 +3548,11 @@ function Hide-ToSide {
             $isLeft = $r.Side -eq 'left'
             $script:MainPanel.Visibility = 'Collapsed'
             $script:Window.MinWidth = 0; $script:Window.MinHeight = 0
-            $script:Window.Width = 30; $script:Window.Height = 96
+            $script:Window.Width = 30; $script:Window.Height = 122
             $script:Window.Left = if ($isLeft) { $r.Area.Left } else { $r.Area.Right - 30 }
-            $script:Window.Top = [math]::Max($r.Area.Top, [math]::Min($r.Area.Bottom - 96, $r.Top + ($r.Height - 96) / 2))
+            Move-SideTab $(if ($null -ne $script:Config.tabTop) { $script:Config.tabTop } else { $r.Top + ($r.Height - 122) / 2 })
             $script:EdgeTabArrow.Text = if ($isLeft) { '›' } else { '‹' }
-            $script:EdgeTab.Visibility = 'Visible'
+            $script:EdgePanel.Visibility = 'Visible'
             $script:EdgeTab.ApplyTemplate() | Out-Null
             $script:EdgeTab.Template.FindName('Bd', $script:EdgeTab).CornerRadius = if ($isLeft) {
                 New-Object System.Windows.CornerRadius(0, 10, 10, 0) } else { New-Object System.Windows.CornerRadius(10, 0, 0, 10) }
@@ -3540,7 +3567,7 @@ function Show-FromSide {
     if ($script:SideState -ne 'hidden') { return }
     $script:SideState = 'moving'
     $r = $script:SideReturn
-    $script:EdgeTab.Visibility = 'Collapsed'
+    $script:EdgePanel.Visibility = 'Collapsed'
     $script:Window.Left = $r.EdgeLeft; $script:Window.Top = $r.Top
     $script:Window.Width = $r.Width; $script:Window.Height = $r.Height
     $script:Window.MinWidth = $r.MinWidth; $script:Window.MinHeight = $r.MinHeight
@@ -3749,6 +3776,36 @@ $script:AssistToggleBtn.Add_Click({ Switch-Assist })
 $script:DismissAssistBtn.Add_Click({ Switch-Assist })
 $script:SideHideBtn.Add_Click({ Hide-ToSide })
 $script:EdgeTab.Add_Click({ Show-FromSide })
+$script:TabPinBtn.Add_Click({
+    $script:Config.tabPinned = -not [bool]$script:Config.tabPinned
+    Save-Config
+    Sync-TabPinUI
+})
+
+# Dragging moves the tab along the edge; a press without movement still counts as a click
+$script:EdgeTab.Add_PreviewMouseLeftButtonDown({
+    $script:TabDrag = @{ StartY = [System.Windows.Forms.Cursor]::Position.Y; StartTop = $script:Window.Top; Moved = $false }
+})
+$script:EdgeTab.Add_PreviewMouseMove({
+    param($s, $e)
+    $drag = $script:TabDrag
+    if (-not $drag -or $script:Config.tabPinned -or $e.LeftButton -ne 'Pressed') { return }
+    $pixels = [System.Windows.Forms.Cursor]::Position.Y - $drag.StartY
+    if (-not $drag.Moved -and [math]::Abs($pixels) -lt 5) { return }
+    $drag.Moved = $true
+    $scale = [System.Windows.PresentationSource]::FromVisual($script:Window).CompositionTarget.TransformFromDevice.M22
+    Move-SideTab ($drag.StartTop + $pixels * $scale)
+})
+$script:EdgeTab.Add_PreviewMouseLeftButtonUp({
+    param($s, $e)
+    $moved = $script:TabDrag -and $script:TabDrag.Moved
+    $script:TabDrag = $null
+    if (-not $moved) { return }
+    $e.Handled = $true
+    $script:EdgeTab.ReleaseMouseCapture()
+    $script:Config.tabTop = [math]::Round($script:Window.Top, 0)
+    Save-Config
+})
 $script:ReanalyzeBtn.Add_Click({ Update-SuggestionPanel; Set-Status -Text 'Intent updated' -Tone 'ok' -ResetAfterMs 1200 })
 
 $script:PinBtn.Add_Click({ $script:Config.pinned = -not [bool]$script:Config.pinned; Sync-PinUI; Save-Config })
@@ -3862,6 +3919,7 @@ $script:Window.Add_Loaded({
     $script:PollTimer.Start()
     Sync-ActionButtonUI
     Sync-SideUI
+    Sync-TabPinUI
     Update-SuggestionPanel
     Sync-SnowUI
     $script:PromptBox.Focus() | Out-Null

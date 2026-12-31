@@ -107,6 +107,31 @@ Copy-Item (Join-Path $repo 'categories.json') $temp
 '{"version":3,"activeModelId":"m","assistVisible":true,"window":{"width":800,"height":580},"models":[{"id":"m","provider":"ollama","modelName":"test"},{"broken":true}]}' |
     Set-Content (Join-Path $temp 'config.json') -Encoding ASCII
 
+# A stand-in for the AI providers. Like their newest models, it refuses the temperature setting.
+$port = 18643
+$server = [powershell]::Create()
+$server.AddScript({
+    param($port)
+    $listener = New-Object System.Net.HttpListener
+    $listener.Prefixes.Add("http://localhost:$port/")
+    $listener.Start()
+    while ($true) {
+        $context = $listener.GetContext()
+        $body = (New-Object System.IO.StreamReader($context.Request.InputStream)).ReadToEnd()
+        $reason = if ($body -match '"cut-model"') { 'length' } else { 'stop' }
+        $context.Response.StatusCode = 200
+        $reply = if ($context.Request.Url.AbsolutePath -eq '/api/tags') { '{"models":[{"name":"only-model"}]}' }
+        elseif ($body -match '"temperature"' -or ($body -match '"max_tokens"' -and $body -match 'gpt-6|cut-model')) {
+            $context.Response.StatusCode = 400
+            if ($body -match '"temperature"') { '{"error":{"message":"temperature is not supported with this model"}}' } else { '{"error":{"message":"max_tokens is not supported with this model"}}' }
+        } else { '{"choices":[{"message":{"content":"hello"},"finish_reason":"' + $reason + '"}],"content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn"}' }
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($reply)
+        $context.Response.OutputStream.Write($bytes, 0, $bytes.Length)
+        $context.Response.Close()
+    }
+}).AddArgument($port) | Out-Null
+$server.BeginInvoke() | Out-Null
+
 $source = [System.IO.File]::ReadAllText((Join-Path $repo 'MasterPrompter.ps1'))
 $run = '$script:Window.ShowDialog() | Out-Null'
 if (-not $source.TrimEnd().EndsWith($run)) { throw 'The app no longer ends with ShowDialog; update this test.' }
@@ -117,6 +142,13 @@ $app = Join-Path $temp 'MasterPrompter.ps1'
 . $app
 
 try {
+    # Calls to the providers, sent to the stand-in instead
+    $call = [scriptblock]::Create(($script:CallAiScript.ToString() -replace 'https://api\.(openai|anthropic)\.com', "http://localhost:$port"))
+    Check 'OpenAI: works with models that refuse older settings' ((& $call 'openai' 'k' 'gpt-6-luna' '' 0.35 4096 's' 'draft') -eq 'hello')
+    Check 'Anthropic: works with models that refuse temperature' ((& $call 'anthropic' 'k' 'claude-sonnet-5-6' '' 0.35 4096 's' 'draft') -eq 'hello')
+    $message = ''
+    try { & $call 'openai' 'k' 'cut-model' '' 0.35 4096 's' 'draft' | Out-Null } catch { $message = $_.Exception.Message }
+    Check 'a cut-off answer is refused' ($message -like 'The answer was cut off*')
     $script:CallAiScript = { 'result' }
     $script:Window.Show()
     Wait-Ui 500
@@ -133,6 +165,48 @@ try {
     Check 'key with spaces is rejected' (-not (Test-ApiKeyFormat 'openai' 'sk-1234567890 1234567890').Ok)
     Save-Config
     Check 'settings survive a save and reload' ((Load-Config).activeModelId -eq 'm')
+    Check 'saving leaves no temporary file' (-not (Test-Path "$script:ConfigPath.tmp"))
+    Save-TextFile (Join-Path $temp 'missing\file.json') 'x'
+    Check 'a failed save shows a message' ($script:StatusHint.Text -like 'Could not save file.json*')
+    Check 'a position on no screen is noticed' ((Test-OnScreen 100 100) -and -not (Test-OnScreen 90000 100))
+    Check 'words containing ui are not design requests' ((Detect-LocalIntent 'build quickly' ([pscustomobject]@{ id = 'general'; name = 'General' })) -notmatch 'visual')
+
+    # Fetching from a server that has one model
+    $script:Fetched = ''
+    $dialog = New-Object System.Windows.Threading.DispatcherTimer
+    $dialog.Interval = [TimeSpan]::FromMilliseconds(600)
+    $dialog.Add_Tick({
+        param($s, $e)
+        $s.Stop()
+        $ui = $script:ModelModalUI
+        try {
+            $ui.ProviderCombo.SelectedIndex = @($script:Providers.Keys).IndexOf('ollama')
+            $ui.BaseUrlBox.Text = "http://localhost:$port"
+            $ui.FetchBtn.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent)))
+            $script:Fetched = $ui.ModelNameCombo.Text
+            Wait-Ui 200
+            $main = $script:Window; $script:Window = $ui.Window; Save-Screenshot 'model-window'; $script:Window = $main
+        } finally { $ui.Window.Close() }
+    })
+    $dialog.Start()
+    Open-ModelModal | Out-Null
+    Check 'fetching a single model keeps its whole name' ($script:Fetched -eq 'only-model')
+
+    # Removing things asks first
+    function Confirm-Loss { $script:Asked = $true; return $false }
+    $script:Asked = $false
+    $dialog = New-Object System.Windows.Threading.DispatcherTimer
+    $dialog.Interval = [TimeSpan]::FromMilliseconds(600)
+    $dialog.Add_Tick({
+        param($s, $e)
+        $s.Stop()
+        try { $script:ManageModelsUI.DeleteBtn.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent))) }
+        finally { $script:ManageModelsUI.Window.Close() }
+    })
+    $dialog.Start()
+    Open-ManageModelsModal
+    Check 'answering No keeps the model' ($script:Asked -and @($script:Config.models).Count -eq 1)
+    function Confirm-Loss { return $true }
 
     # Rewrite, undo and redo
     $script:PromptBox.Text = 'my draft'
@@ -146,6 +220,13 @@ try {
     Check 'clear empties the draft' ($script:PromptBox.Text -eq '')
     Undo-LastEnhance
     Check 'undo restores cleared text' ($script:PromptBox.Text -eq 'result')
+
+    # A failed rewrite
+    $steps = $script:UndoStack.Count
+    $script:CallAiScript = { throw 'no connection' }
+    Start-Enhance; Wait-Job
+    Check 'a failed rewrite keeps the text and adds no undo step' ($script:PromptBox.Text -eq 'result' -and $script:UndoStack.Count -eq $steps)
+    $script:CallAiScript = { 'result' }
 
     # Green pulse
     Show-DoneGlow; Wait-Ui 600
@@ -163,6 +244,10 @@ try {
     Switch-Assist; Wait-Ui 400
     Check 'window shrinks when Assist closes' ($script:Window.Height -eq $before)
     $area = Get-ScreenArea
+    $script:Window.Top = $area.Bottom - $script:Window.Height
+    Switch-Assist; Wait-Ui 400
+    Check 'Assist stays on the screen at the bottom edge' ($script:Window.Top + $script:Window.Height -le $area.Bottom + 1)
+    Switch-Assist; Wait-Ui 400
     $script:Config.pinned = $false; Sync-PinUI
     foreach ($side in 'left', 'right') {
         $script:Window.Left = if ($side -eq 'left') { $area.Left + 40 } else { $area.Right - 520 }
@@ -184,18 +269,25 @@ try {
     # Themes and custom colours
     Check 'taskbar question is skipped when run from source' (-not $script:Config.taskbarAsked)
     Open-SettingsMenu; Wait-Ui 200
-    Check 'settings menu offers themes' ($script:SettingsMenu.Items.Count -eq 2)
+    $themeMenu = @($script:SettingsMenu.Items | Where-Object { $_ -is [System.Windows.Controls.MenuItem] -and $_.Header -eq 'Theme' })[0]
+    Check 'settings menu offers every theme and marks the current one' ($themeMenu.Items.Count -eq $script:Themes.Count + 1 -and (@($themeMenu.Items | Where-Object IsChecked).Header -join ',') -eq 'Midnight')
     $script:SettingsMenu.IsOpen = $false
+    Use-Theme 'Ocean'
+    Check 'a chosen theme is saved' ((Load-Config).theme -eq 'Ocean')
     $script:Window.Left = $area.Left + 20; $script:Window.Top = $area.Top + 20
     Open-ThemeWindow; Wait-Ui 400
     $ui = $script:ThemeUI
+    Check 'color tools stay hidden until Custom is chosen' (-not $ui.CustomPanel.IsVisible)
+    $main = $script:Window; $script:Window = $ui.Window; Save-Screenshot 'theme-window-simple'; $script:Window = $main
     foreach ($name in $script:Themes.Keys) {
         $script:Config.theme = $name; $script:Config.customColorsOn = $false; Update-Theme; Wait-Ui 150
         $expected = $script:Themes[$name]
         Check "$name theme colours the window" ((Get-PartColor 'CardBorder' 'Background').ToString() -eq "#FF$($expected[0].Substring(1))" -and (Get-PartColor 'EnhanceBtn' 'Background').ToString() -eq "#FF$($expected[7].Substring(1))")
         Save-Screenshot "theme-$name"
     }
-    $script:Config.theme = 'Midnight'; Update-Theme
+    Use-Theme 'Midnight'
+    $ui.Custom.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent))); Wait-Ui 200
+    Check 'Custom shows the color tools' $ui.CustomPanel.IsVisible
 
     Set-PickMode $true
     $spot = $script:RephraseBtn.PointToScreen((New-Object System.Windows.Point(20, 10)))

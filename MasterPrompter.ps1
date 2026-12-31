@@ -192,6 +192,7 @@ $script:SnowFlakes = New-Object System.Collections.Generic.List[object]
 $script:SnowRng = New-Object System.Random
 $script:SnowPhase = 0.0
 $script:BootWarning = ''
+$script:Started = $false
 $script:PromptScrollViewer = $null
 $script:PromptScrollTarget = 0.0
 $script:PromptScrollTimer = $null
@@ -253,22 +254,22 @@ $script:Providers = [ordered]@{
     openai = @{
         Label        = 'OpenAI'
         Short        = 'OpenAI'
-        DefaultModel = 'gpt-4o-mini'
+        DefaultModel = 'gpt-6-luna'
         KeyUrl       = 'https://platform.openai.com/api-keys'
         KeyPrefix    = 'sk-'
         KeyHint      = "OpenAI keys start with 'sk-'."
         NeedsKey     = $true
-        Presets      = @('gpt-4o-mini', 'gpt-4.1-mini', 'gpt-4.1')
+        Presets      = @('gpt-6-luna')
     }
     anthropic = @{
         Label        = 'Anthropic'
         Short        = 'Anthropic'
-        DefaultModel = 'claude-sonnet-4-20250514'
+        DefaultModel = 'claude-sonnet-5-6'
         KeyUrl       = 'https://console.anthropic.com/settings/keys'
         KeyPrefix    = 'sk-ant-'
         KeyHint      = "Anthropic keys start with 'sk-ant-'."
         NeedsKey     = $true
-        Presets      = @('claude-sonnet-4-20250514', 'claude-haiku-4-5-20251001')
+        Presets      = @('claude-sonnet-5-6', 'claude-opus-5-6', 'claude-haiku-5-5')
     }
     cohere = @{
         Label        = 'Cohere'
@@ -411,10 +412,20 @@ function Get-DefaultCategoriesData {
     }
 }
 
-function Save-Categories {
-    $json = $script:CategoriesData | ConvertTo-Json -Depth 10
-    [System.IO.File]::WriteAllText($script:CategoriesPath, $json, $script:Utf8NoBom)
+# Writes a new file first and then swaps it in, so a crash or full disk cannot leave half a file
+function Save-TextFile {
+    param([string]$Path, [string]$Text)
+    try {
+        [System.IO.File]::WriteAllText("$Path.tmp", $Text, $script:Utf8NoBom)
+        if (Test-Path $Path) { [System.IO.File]::Replace("$Path.tmp", $Path, [NullString]::Value) }
+        else { [System.IO.File]::Move("$Path.tmp", $Path) }
+    } catch {
+        $script:BootWarning = "Could not save $(Split-Path -Leaf $Path). Is the app folder write-protected?"
+        if ($script:Started) { Set-Status -Text $script:BootWarning -Tone 'warn' -ResetAfterMs 6000 }
+    }
 }
+
+function Save-Categories { Save-TextFile $script:CategoriesPath ($script:CategoriesData | ConvertTo-Json -Depth 10) }
 
 function Load-Categories {
     if (Test-Path $script:CategoriesPath) {
@@ -470,9 +481,21 @@ $script:ThemeKeys = 'Window', 'Panel', 'Button', 'Border', 'Text', 'Muted', 'Acc
 $script:Themes = [ordered]@{
     Midnight = '#111621', '#131923', '#171D28', '#2B3547', '#EDF1FA', '#8C9BB8', '#A9B8FF', '#7186FF', '#FFFFFF', '#263A6B', '#FFFFFF', '#59D6A0', '#F87171'
     Graphite = '#17181B', '#1E1F23', '#26282D', '#3A3D45', '#F0F0F2', '#A0A4AE', '#D5D8E0', '#E6E8EC', '#17181B', '#3A3D45', '#FFFFFF', '#59D6A0', '#F87171'
+    Forest   = '#0F1A16', '#13211C', '#182A23', '#2B463B', '#EAF5EF', '#8FB0A2', '#8FE0BC', '#28805B', '#FFFFFF', '#1D4A38', '#FFFFFF', '#59D6A0', '#F87171'
+    Sunset   = '#1F1420', '#281A28', '#332133', '#523550', '#FBEFF4', '#C09DB3', '#FFB38A', '#C84667', '#FFFFFF', '#5A2B47', '#FFFFFF', '#59D6A0', '#FF8A80'
+    Ocean    = '#0B1B26', '#0F2331', '#142C3D', '#25475E', '#E8F4FA', '#8AACC0', '#7FD4F5', '#0E7FA8', '#FFFFFF', '#12465F', '#FFFFFF', '#59D6A0', '#F98080'
+    Lavender = '#1A1628', '#211C33', '#2A2440', '#453B66', '#F3EFFC', '#A99FC6', '#CDB8FF', '#7F5AD6', '#FFFFFF', '#40307A', '#FFFFFF', '#59D6A0', '#FF8A8A'
+    Coffee   = '#1E1713', '#271E19', '#322721', '#523F34', '#F7EFE8', '#BBA593', '#F0C08A', '#A8622A', '#FFFFFF', '#5A3A22', '#FFFFFF', '#6FD6A0', '#FF8F80'
+    Contrast = '#000000', '#000000', '#141414', '#8A8A8A', '#FFFFFF', '#D0D0D0', '#FFE45C', '#FFD60A', '#000000', '#FFFFFF', '#000000', '#5CF2A8', '#FF9A9A'
     Light    = '#F5F6FA', '#FFFFFF', '#FFFFFF', '#C9CFDC', '#1B2130', '#5A657A', '#4453C4', '#4453C4', '#FFFFFF', '#E1E5FB', '#2B378F', '#0B7A4B', '#C22F2F'
-    Forest   = '#0F1A16', '#13211C', '#182A23', '#2B463B', '#EAF5EF', '#8FB0A2', '#8FE0BC', '#2F8F68', '#FFFFFF', '#1D4A38', '#FFFFFF', '#59D6A0', '#F87171'
-    Sunset   = '#1F1420', '#281A28', '#332133', '#523550', '#FBEFF4', '#C09DB3', '#FFB38A', '#E0607E', '#FFFFFF', '#5A2B47', '#FFFFFF', '#59D6A0', '#FF8A80'
+    Paper    = '#FAF5EA', '#FFFDF7', '#FFFDF7', '#DDD0B8', '#33291C', '#6F604B', '#96501A', '#96501A', '#FFFFFF', '#F3E1C8', '#6E3A10', '#1F7545', '#B93227'
+    Mint     = '#EEF8F3', '#FFFFFF', '#FFFFFF', '#BEDACD', '#15302A', '#4C6B60', '#0A7558', '#0A7558', '#FFFFFF', '#D3EFE4', '#0A5641', '#0A7A4B', '#BE3030'
+    Rose     = '#FCF1F4', '#FFFFFF', '#FFFFFF', '#E6C6D0', '#3A1A26', '#7A5563', '#B32E5C', '#B32E5C', '#FFFFFF', '#F9DCE5', '#861E43', '#17754A', '#B42626'
+}
+
+function Test-LightTheme {
+    param([string]$Name)
+    return ([System.Windows.Media.ColorConverter]::ConvertFromString($script:Themes[$Name][0]).G -gt 128)
 }
 
 function Get-DefaultConfig {
@@ -500,12 +523,7 @@ function Get-DefaultConfig {
     }
 }
 
-function Save-Config {
-    try {
-        $json = $script:Config | ConvertTo-Json -Depth 10
-        [System.IO.File]::WriteAllText($script:ConfigPath, $json, $script:Utf8NoBom)
-    } catch { }
-}
+function Save-Config { Save-TextFile $script:ConfigPath ($script:Config | ConvertTo-Json -Depth 10) }
 
 function Load-Config {
     $cfg = Get-DefaultConfig
@@ -544,13 +562,14 @@ function Load-Config {
             if ($loaded.PSObject.Properties['models'] -and $loaded.models) {
                 foreach ($m in @($loaded.models)) {
                     if (-not $m -or -not $m.PSObject.Properties['provider'] -or -not $m.PSObject.Properties['modelName']) { continue }
+                    if (-not $script:Providers.Contains([string]$m.provider)) { continue }
                     $temp = 0.35; $maxTok = 4096
                     if ($m.PSObject.Properties['settings'] -and $m.settings) {
                         if ($m.settings.PSObject.Properties['temperature'] -and $null -ne $m.settings.temperature) { $temp = [double]$m.settings.temperature }
                         if ($m.settings.PSObject.Properties['maxOutputTokens'] -and $null -ne $m.settings.maxOutputTokens) { $maxTok = [int]$m.settings.maxOutputTokens }
                     }
                     $mlist.Add([ordered]@{
-                        id              = [string]$m.id
+                        id              = if ($m.PSObject.Properties['id'] -and $m.id) { [string]$m.id } else { "$($m.provider)::$($m.modelName)" }
                         provider        = [string]$m.provider
                         modelName       = [string]$m.modelName
                         displayName     = if ($m.PSObject.Properties['displayName'] -and $m.displayName) { [string]$m.displayName } else { "$([string]$m.provider) · $(Format-ShortModelName ([string]$m.modelName))" }
@@ -689,7 +708,7 @@ $script:CallAiScript = {
             return 'API key was rejected (unauthorized). Double-check or create a fresh key.'
         }
         if ($statusCode -eq 404) {
-            return 'Model ID not found for this provider. Click Fetch Models to choose an active one.'
+            return 'Model ID not found for this provider. It may have been retired. Open Settings, Models, Edit, then Fetch Models to choose another.'
         }
         if ($statusCode -eq 429) {
             return 'Rate limit reached on this key. Key looks valid — wait briefly and retry.'
@@ -741,6 +760,23 @@ $script:CallAiScript = {
         }
     }
 
+    # Newer models reject the temperature setting, so ask again without it
+    function Post-ChatJson([string]$url, [hashtable]$headers, [hashtable]$payload, [int]$timeoutMs) {
+        try { return Post-JsonUtf8 $url $headers ($payload | ConvertTo-Json -Depth 8 -Compress) $timeoutMs }
+        catch {
+            if ($_.Exception.Message -notmatch 'temperature' -or -not $payload.ContainsKey('temperature')) { throw }
+            $payload.Remove('temperature')
+            return Post-JsonUtf8 $url $headers ($payload | ConvertTo-Json -Depth 8 -Compress) $timeoutMs
+        }
+    }
+
+    # A half-finished answer must not replace the draft
+    function Stop-IfCutOff($Object, [string]$Property) {
+        if ($Object.PSObject.Properties[$Property] -and [string]$Object.$Property -match '^(length|max_tokens)$') {
+            throw 'The answer was cut off. Raise "Longest answer" for this model in Settings, Models, Edit.'
+        }
+    }
+
     function Clean-Output([string]$text) {
         if ([string]::IsNullOrWhiteSpace($text)) { return '' }
         $cleaned = [System.Text.RegularExpressions.Regex]::Replace($text, '(?s)<think>.*?</think>', '').Trim()
@@ -769,6 +805,7 @@ $script:CallAiScript = {
         if (-not $obj.PSObject.Properties['candidates'] -or -not $obj.candidates -or $obj.candidates.Count -eq 0) {
             throw 'Gemini returned no response candidates.'
         }
+        Stop-IfCutOff $obj.candidates[0] 'finishReason'
         $texts = @()
         foreach ($p in $obj.candidates[0].content.parts) {
             if ($p.PSObject.Properties['thought'] -and $p.thought -eq $true) { continue }
@@ -786,14 +823,15 @@ $script:CallAiScript = {
             temperature = $Temperature
             system = $SystemPrompt
             messages = @(@{ role = 'user'; content = $wrappedUser })
-        } | ConvertTo-Json -Depth 8 -Compress
+        }
         $headers = @{
             'x-api-key' = $ApiKey
             'anthropic-version' = '2023-06-01'
             'User-Agent' = 'MasterPrompter/3.0'
         }
-        $raw = Post-JsonUtf8 $url $headers $payload 45000
+        $raw = Post-ChatJson $url $headers $payload 45000
         $obj = $raw | ConvertFrom-Json
+        Stop-IfCutOff $obj 'stop_reason'
         $texts = @()
         foreach ($b in @($obj.content)) {
             if ($b.PSObject.Properties['type'] -and $b.type -eq 'text' -and $b.PSObject.Properties['text']) {
@@ -814,10 +852,11 @@ $script:CallAiScript = {
                 @{ role = 'system'; content = $SystemPrompt },
                 @{ role = 'user'; content = $wrappedUser }
             )
-        } | ConvertTo-Json -Depth 8 -Compress
+        }
         $headers = @{ 'Authorization' = "Bearer $ApiKey"; 'User-Agent' = 'MasterPrompter/3.0' }
-        $raw = Post-JsonUtf8 $url $headers $payload 45000
+        $raw = Post-ChatJson $url $headers $payload 45000
         $obj = $raw | ConvertFrom-Json
+        Stop-IfCutOff $obj 'finish_reason'
         $texts = @()
         foreach ($b in @($obj.message.content)) {
             if ($b.PSObject.Properties['text'] -and $b.text) { $texts += [string]$b.text }
@@ -845,12 +884,15 @@ $script:CallAiScript = {
             )
             temperature = $Temperature
             max_tokens = $MaxTokens
-        } | ConvertTo-Json -Depth 8 -Compress
-        $raw = Post-JsonUtf8 $url $headers $payload 45000
+        }
+        # OpenAI's newer models only accept the newer name of this setting
+        if ($Provider -eq 'openai') { $payload['max_completion_tokens'] = $MaxTokens; $payload.Remove('max_tokens') }
+        $raw = Post-ChatJson $url $headers $payload 45000
         $obj = $raw | ConvertFrom-Json
         if (-not $obj.PSObject.Properties['choices'] -or -not $obj.choices -or $obj.choices.Count -eq 0) {
             throw 'Model returned no choices.'
         }
+        Stop-IfCutOff $obj.choices[0] 'finish_reason'
         $out = Clean-Output ([string]$obj.choices[0].message.content)
         if (-not $out) { throw 'Model returned empty text.' }
         return $out
@@ -869,6 +911,7 @@ $script:CallAiScript = {
         } | ConvertTo-Json -Depth 8 -Compress
         $raw = Post-JsonUtf8 $url @{ 'User-Agent' = 'MasterPrompter/3.0' } $payload 60000
         $obj = $raw | ConvertFrom-Json
+        Stop-IfCutOff $obj 'done_reason'
         $out = Clean-Output ([string]$obj.message.content)
         if (-not $out) { throw 'Ollama returned empty text.' }
         return $out
@@ -963,7 +1006,7 @@ function Detect-LocalIntent {
         }
         if ($t -match 'fix|bug|crash|broken|error|fehler|kaputt|stürzt') { return "$label · bug focus" }
         if ($t -match 'idea|brainstorm|option|idee|überleg') { return "$label · exploring ideas" }
-        if ($t -match 'ui|button|design|color|look|layout|farbe|knopf') { return "$label · UX / visual tweak" }
+        if ($t -match '\bui\b|button|design|color|look|layout|farbe|knopf') { return "$label · UX / visual tweak" }
         return $label
     }
     if (-not $t.Trim()) { return 'Pick a category or start typing' }
@@ -1502,7 +1545,7 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
                     </StackPanel>
 
                     <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,4,0">
-                        <Button x:Name="AssistToggleBtn" Style="{StaticResource GhostIconBtn}" Height="26" ToolTip="Toggle Intent &amp; Suggestions panel">
+                        <Button x:Name="AssistToggleBtn" Style="{StaticResource GhostIconBtn}" Height="26" ToolTip="Show or hide suggestions for your prompt">
                             <StackPanel Orientation="Horizontal">
                                 <TextBlock Text="✦" Foreground="{DynamicResource T.Accent}" FontSize="11" Margin="0,0,5,0"/>
                                 <TextBlock x:Name="AssistToggleLabel" Text="Assist" FontSize="11"/>
@@ -1512,13 +1555,13 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
                                 Focusable="True"
                                 AutomationProperties.Name="Toggle Snow"
                                 AutomationProperties.HelpText="Toggle falling snow overlay on the Master Prompter window"
-                                ToolTip="Toggle Snow (❄)">
+                                ToolTip="Snow effect on or off">
                             <TextBlock x:Name="SnowToggleLabel" Text="❄" FontSize="12"/>
                         </Button>
                         <Button x:Name="PinBtn" Style="{StaticResource GhostIconBtn}" Height="26">
                             <TextBlock Text="Pin" FontSize="11" FontWeight="SemiBold"/>
                         </Button>
-                        <Button x:Name="ManageModelsBtn" Style="{StaticResource GhostIconBtn}" Height="26" AutomationProperties.Name="Settings" ToolTip="Settings: models, theme and colors">
+                        <Button x:Name="ManageModelsBtn" Style="{StaticResource GhostIconBtn}" Height="26" AutomationProperties.Name="Settings" ToolTip="Settings">
                             <TextBlock Text="⚙" FontSize="12.5"/>
                         </Button>
                         <Button x:Name="SideHideBtn" Style="{StaticResource GhostIconBtn}" Height="26" Background="{DynamicResource T.Copy}" Foreground="{DynamicResource T.CopyText}" Margin="3,0"
@@ -1552,15 +1595,15 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
                                            Margin="0,0,8,0" TextTrimming="CharacterEllipsis"/>
                             </DockPanel>
                             <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                                <Button x:Name="UndoBtn" Style="{StaticResource PillBtn}" Width="26" Height="22" IsEnabled="False" Margin="0,0,4,0" Padding="0" ToolTip="Undo back to previous draft">
+                                <Button x:Name="UndoBtn" Style="{StaticResource PillBtn}" Width="26" Height="22" IsEnabled="False" Margin="0,0,4,0" Padding="0" ToolTip="Undo">
                                 <TextBlock Text="↩" FontSize="11"/>
                             </Button>
-                                <Button x:Name="RedoBtn" Style="{StaticResource PillBtn}" Width="26" Height="22" IsEnabled="False" Margin="0,0,4,0" Padding="0" ToolTip="Redo the last undone draft change">
+                                <Button x:Name="RedoBtn" Style="{StaticResource PillBtn}" Width="26" Height="22" IsEnabled="False" Margin="0,0,4,0" Padding="0" ToolTip="Redo">
                                 <TextBlock Text="↪" FontSize="11"/>
                             </Button>
                                 <Button x:Name="ClearBtn" Style="{StaticResource PillBtn}" Height="22" Padding="8,0"
                                         Foreground="{DynamicResource T.Bad}" AutomationProperties.Name="Clear this draft text"
-                                        ToolTip="Clear only the text in this draft. Models, settings, and categories stay unchanged.">
+                                        ToolTip="Clear the text. Undo brings it back.">
                                     <StackPanel Orientation="Horizontal">
                                         <TextBlock Text="⌫" FontSize="11" Margin="0,0,4,0"/>
                                         <TextBlock Text="Clear" FontSize="10"/>
@@ -1623,10 +1666,10 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
                         <ComboBox x:Name="CategoryCombo" Style="{StaticResource PickerCombo}" Height="28" Margin="0,0,6,0"
-                                  ToolTip="Starter &amp; custom categories (+ Create New...)"/>
+                                  ToolTip="What kind of prompt you are writing"/>
                         <ComboBox x:Name="ModelCombo" Grid.Column="1" Style="{StaticResource PickerCombo}" Height="28" Margin="0,0,6,0"
-                                  ToolTip="Active connected model (no re-entering keys)"/>
-                        <Button x:Name="NewModelBtn" Grid.Column="2" Style="{StaticResource PillBtn}" Height="28" ToolTip="Connect a new provider + model">
+                                  ToolTip="The AI model that rewrites your text"/>
+                        <Button x:Name="NewModelBtn" Grid.Column="2" Style="{StaticResource PillBtn}" Height="28" ToolTip="Add another AI model">
                             <TextBlock x:Name="NewModelLabel" Text="+ Model"/>
                         </Button>
                     </Grid>
@@ -1639,13 +1682,13 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
                         <Button x:Name="RephraseBtn" Style="{StaticResource PillBtn}" Grid.Column="0" Height="32" Margin="0,0,6,0" Padding="6,0"
-                                AutomationProperties.Name="Rephrase current prompt" ToolTip="Rephrase the current text while preserving its meaning">
+                                AutomationProperties.Name="Rephrase current prompt" ToolTip="Says the same thing more clearly">
                             <StackPanel Orientation="Horizontal">
                                 <TextBlock Text="↻" Foreground="{DynamicResource T.Accent}" FontSize="13" Margin="0,0,5,0"/>
                                 <TextBlock Text="Rephrase"/>
                             </StackPanel>
                         </Button>
-                        <Button x:Name="EnhanceBtn" Grid.Column="1" Style="{StaticResource SendBtn}" Height="32" MinWidth="0" Margin="0,0,6,0" Padding="6,0" ToolTip="Analyze intent &amp; rewrite inside this box — nothing gets sent (Ctrl+Enter)">
+                        <Button x:Name="EnhanceBtn" Grid.Column="1" Style="{StaticResource SendBtn}" Height="32" MinWidth="0" Margin="0,0,6,0" Padding="6,0" ToolTip="Turns your draft into a detailed prompt (Ctrl+Enter)">
                             <StackPanel Orientation="Horizontal">
                                 <TextBlock x:Name="EnhanceLabel" Text="Master Prompter"/>
                                 <TextBlock x:Name="EnhanceArrow" Text=" ↵" Opacity="0.65" FontWeight="Normal"/>
@@ -1653,7 +1696,7 @@ if (-not (Get-CategoryById $script:Config.activeCategoryId)) {
                                              Visibility="Collapsed" Foreground="{DynamicResource T.MainText}" Background="#4C5B9B"/>
                             </StackPanel>
                         </Button>
-                        <Button x:Name="CopyBtn" Style="{StaticResource CopyBtnStyle}" Grid.Column="2" Height="32" MinWidth="76" Padding="8,0" ToolTip="Copy prompt to clipboard">
+                        <Button x:Name="CopyBtn" Style="{StaticResource CopyBtnStyle}" Grid.Column="2" Height="32" MinWidth="76" Padding="8,0" ToolTip="Copy the text above">
                             <TextBlock x:Name="CopyLabel" Text="Copy"/>
                         </Button>
                     </Grid>
@@ -1832,11 +1875,21 @@ function Set-PartDefault {
 function Update-Theme {
     $colors = $script:Themes[$script:Config.theme]
     for ($i = 0; $i -lt $script:ThemeKeys.Count; $i++) { $script:Window.Resources["T.$($script:ThemeKeys[$i])"] = [System.Windows.Media.Brush](New-Brush $colors[$i]) }
+    # White snow cannot be seen on a light window
+    $script:Window.Resources['T.Snow'] = [System.Windows.Media.Brush](New-Brush $(if (Test-LightTheme $script:Config.theme) { $colors[6] } else { '#FFFFFF' }))
     foreach ($name in $script:Parts.Keys) {
         foreach ($kind in @($script:Parts[$name].Colors.Keys)) { Update-Part $name $kind }
     }
 }
 Update-Theme
+
+# True when a point, in WPF units, is on any connected screen
+function Test-OnScreen {
+    param([double]$X, [double]$Y)
+    $scale = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds.Width / [System.Windows.SystemParameters]::PrimaryScreenWidth
+    $point = New-Object System.Drawing.Point([int]($X * $scale), [int]($Y * $scale))
+    return [bool]([System.Windows.Forms.Screen]::AllScreens | Where-Object { $_.WorkingArea.Contains($point) })
+}
 
 # Restore window size & position
 $workArea = [System.Windows.SystemParameters]::WorkArea
@@ -1845,8 +1898,10 @@ $script:Window.Height = [math]::Max($script:Window.MinHeight, [double]$script:Co
 if ($null -ne $script:Config.window.left -and $null -ne $script:Config.window.top) {
     $l = [double]$script:Config.window.left
     $t = [double]$script:Config.window.top
-    if ($l -lt $workArea.Left - 80 -or $l -gt $workArea.Right - 140) { $l = $workArea.Left + ($workArea.Width - $script:Window.Width) / 2 }
-    if ($t -lt $workArea.Top - 10 -or $t -gt $workArea.Bottom - 80) { $t = $workArea.Bottom - $script:Window.Height - 48 }
+    if (-not (Test-OnScreen ($l + $script:Window.Width / 2) ($t + 30))) {
+        $l = $workArea.Left + ($workArea.Width - $script:Window.Width) / 2
+        $t = $workArea.Bottom - $script:Window.Height - 48
+    }
     $script:Window.Left = $l
     $script:Window.Top = $t
 } else {
@@ -1887,7 +1942,6 @@ function Set-Status {
 
 function Sync-PinUI {
     $script:Window.Topmost = [bool]$script:Config.pinned
-    $bc = New-Object System.Windows.Media.BrushConverter
     if ($script:Config.pinned) {
         $state = 'Pinned: stays on top of other windows. Click to unpin.'
         Set-PartDefault 'PinBtn' 'Text' 'Good'
@@ -1933,7 +1987,6 @@ function Sync-AssistUI {
         })
         $script:AssistHideTimer.Start()
     }
-    $bc = New-Object System.Windows.Media.BrushConverter
     Set-PartDefault 'AssistToggleBtn' 'Text' $(if ($script:AssistVisible) { 'Accent' } else { 'Muted' })
 }
 
@@ -1959,7 +2012,7 @@ function Initialize-SnowFlakes {
         $ellipse = New-Object System.Windows.Shapes.Ellipse
         $ellipse.Width = $size
         $ellipse.Height = $size
-        $ellipse.Fill = [System.Windows.Media.Brushes]::White
+        $ellipse.SetResourceReference([System.Windows.Shapes.Shape]::FillProperty, 'T.Snow')
         $ellipse.Opacity = $opacity
         $ellipse.IsHitTestVisible = $false
         $x = $script:SnowRng.NextDouble() * $w
@@ -2012,7 +2065,6 @@ function Stop-Snow {
 }
 
 function Sync-SnowUI {
-    $bc = New-Object System.Windows.Media.BrushConverter
     if ($script:SnowEnabled) {
         Set-PartDefault 'SnowToggleBtn' 'Text' 'Accent'
         Set-PartDefault 'SnowToggleBtn' 'Background' 'Border'
@@ -2153,7 +2205,6 @@ function Update-SuggestionPanel {
     if (-not $cat) { return }
 
     $chipStyle = $script:Window.FindResource('ChipBtn')
-    $bc = New-Object System.Windows.Media.BrushConverter
 
     # Template snippet chips (slightly brighter accent border)
     foreach ($tpl in @($cat.templates)) {
@@ -2206,7 +2257,7 @@ function Populate-CategoryCombo {
             if ($c.id -eq $script:Config.activeCategoryId) { $selIdx = $i }
         }
         $sep = New-Object System.Windows.Controls.Separator
-        $sep.Background = (New-Object System.Windows.Media.BrushConverter).ConvertFromString('#2E3138')
+        $sep.SetResourceReference([System.Windows.Controls.Control]::BackgroundProperty, 'T.Border')
         $sep.Margin = New-Object System.Windows.Thickness(4, 3, 4, 3)
         $script:CategoryCombo.Items.Add($sep) | Out-Null
 
@@ -2243,18 +2294,18 @@ function Populate-ModelCombo {
             $item = New-Object System.Windows.Controls.ComboBoxItem
             $item.Content = $label
             $item.Tag = "model|$($m.id)"
-            $item.ToolTip = "$($meta.Label): $($m.modelName) (temp $($m.settings.temperature), max $($m.settings.maxOutputTokens))"
+            $item.ToolTip = "$($meta.Label): $($m.modelName)"
             $idx = $script:ModelCombo.Items.Add($item)
             if ($m.id -eq $script:Config.activeModelId) { $selIdx = $idx }
         }
         if ($models.Count -gt 0) {
             $sep = New-Object System.Windows.Controls.Separator
-            $sep.Background = (New-Object System.Windows.Media.BrushConverter).ConvertFromString('#2E3138')
+            $sep.SetResourceReference([System.Windows.Controls.Control]::BackgroundProperty, 'T.Border')
             $sep.Margin = New-Object System.Windows.Thickness(4, 3, 4, 3)
             $script:ModelCombo.Items.Add($sep) | Out-Null
         }
         $addItem = New-Object System.Windows.Controls.ComboBoxItem
-        $addItem.Content = '+ New Model...'
+        $addItem.Content = '+ Add model...'
         $addItem.Tag = 'action|newmodel'
         $script:ModelCombo.Items.Add($addItem) | Out-Null
 
@@ -2281,12 +2332,12 @@ function Open-ModelModal {
         }
     }
 
-    $titleText = if ($existing) { "Update Model — $($existing.displayName)" } elseif ($IsFirstLaunch) { 'Connect Your First Model' } else { 'Add New Model' }
-    $saveText = if ($existing) { 'Update Model' } elseif ($IsFirstLaunch) { 'Save & Start' } else { 'Save Model' }
+    $titleText = if ($existing) { "Edit Model — $($existing.displayName)" } elseif ($IsFirstLaunch) { 'Connect Your First Model' } else { 'Add a Model' }
+    $saveText = if ($existing) { 'Save changes' } elseif ($IsFirstLaunch) { 'Save & Start' } else { 'Save Model' }
     $subtitle = if ($IsFirstLaunch) {
-        'Master Prompter needs one connected model. API keys are encrypted locally with Windows DPAPI and stay on your PC.'
+        'Master Prompter needs one connected model. Your API key is stored encrypted on this PC and only sent to the provider you choose.'
     } else {
-        'Choose a provider, enter its API key once, and switch anytime from Active Model without re-entering the key.'
+        'Choose a provider and enter its API key once. After that, you can switch models from the list in the main window.'
     }
 
     $titleXml = [System.Security.SecurityElement]::Escape($titleText)
@@ -2296,7 +2347,7 @@ function Open-ModelModal {
     [xml]$xaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="$titleXml" Width="480" Height="560"
+        Title="$titleXml" Width="480" Height="600"
         WindowStartupLocation="CenterOwner" ResizeMode="NoResize"
         Background="#16171B" Foreground="#ECEEF2" Topmost="True" FontFamily="Segoe UI">
     <Window.Resources>
@@ -2315,7 +2366,7 @@ $($script:SharedDarkStyles)
             </StackPanel>
 
             <StackPanel x:Name="ApiKeyPanel">
-                <TextBlock Text="API KEY (encrypted locally via DPAPI)" Style="{StaticResource Label}"/>
+                <TextBlock Text="API KEY (stored encrypted on this PC)" Style="{StaticResource Label}"/>
                 <PasswordBox x:Name="KeyBox" Background="#202227" Foreground="#ECEEF2" BorderBrush="#32353D" BorderThickness="1" Padding="9,7" FontSize="12.5" CaretBrush="#ECEEF2"/>
             </StackPanel>
 
@@ -2334,21 +2385,22 @@ $($script:SharedDarkStyles)
                 <Button x:Name="FetchBtn" Grid.Column="1" Content="↻ Fetch Models" Style="{StaticResource GhostBtn}"/>
             </Grid>
 
-            <TextBlock Text="DISPLAY LABEL (optional)" Style="{StaticResource Label}"/>
+            <TextBlock Text="NAME IN YOUR LIST (optional)" Style="{StaticResource Label}"/>
             <TextBox x:Name="DisplayBox" Style="{StaticResource Input}"/>
 
-            <Grid Margin="0,12,0,0">
+            <TextBlock Text="Fine-tuning: you can leave these as they are." Foreground="#8E939E" FontSize="12" Margin="0,16,0,0"/>
+            <Grid Margin="0,6,0,0">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*"/>
                     <ColumnDefinition Width="12"/>
                     <ColumnDefinition Width="*"/>
                 </Grid.ColumnDefinitions>
                 <StackPanel Grid.Column="0">
-                    <TextBlock Text="TEMPERATURE (0.0 – 1.5)" Foreground="#8E939E" FontSize="11" FontWeight="SemiBold" Margin="0,0,0,4"/>
+                    <TextBlock Text="CREATIVITY (0 exact, 1.5 free)" Foreground="#8E939E" FontSize="11" FontWeight="SemiBold" Margin="0,0,0,4"/>
                     <TextBox x:Name="TempBox" Style="{StaticResource Input}" Text="0.35"/>
                 </StackPanel>
                 <StackPanel Grid.Column="2">
-                    <TextBlock Text="MAX OUTPUT TOKENS" Foreground="#8E939E" FontSize="11" FontWeight="SemiBold" Margin="0,0,0,4"/>
+                    <TextBlock Text="LONGEST ANSWER (tokens)" Foreground="#8E939E" FontSize="11" FontWeight="SemiBold" Margin="0,0,0,4"/>
                     <TextBox x:Name="MaxTokBox" Style="{StaticResource Input}" Text="4096"/>
                 </StackPanel>
             </Grid>
@@ -2456,7 +2508,9 @@ $($script:SharedDarkStyles)
         $ui.StatusText.Foreground = $bc.ConvertFromString('#8E939E')
         $ui.StatusText.Text = "Fetching live models from $($script:Providers[$provId].Short)..."
         try {
-            $models = Fetch-ProviderModels -Provider $provId -ApiKey $ui.KeyBox.Password.Trim() -BaseUrl $ui.BaseUrlBox.Text.Trim()
+            $ui.Window.Dispatcher.Invoke([Action]{}, [System.Windows.Threading.DispatcherPriority]::Background)
+            # @() keeps a single model a list; without it, only the first letter of its name was used
+            $models = @(Fetch-ProviderModels -Provider $provId -ApiKey $ui.KeyBox.Password.Trim() -BaseUrl $ui.BaseUrlBox.Text.Trim())
             if ($models.Count -eq 0) { $ui.StatusText.Text = 'No models returned.'; return }
             $prev = $ui.ModelNameCombo.Text
             $ui.ModelNameCombo.Items.Clear()
@@ -2493,7 +2547,7 @@ $($script:SharedDarkStyles)
         $ui.StatusText.Text = "Testing $($script:Providers[$provId].Short) · $mName..."
         $ui.Window.Dispatcher.Invoke([Action]{}, [System.Windows.Threading.DispatcherPriority]::Background)
         try {
-            $res = & $script:CallAiScript $provId $key $mName $baseUrl 0.2 128 'Rewrite in 1 crisp sentence. Output only the sentence.' 'make a button that improves my prompts'
+            $res = & $script:CallAiScript $provId $key $mName $baseUrl 0.2 2048 'Rewrite in 1 crisp sentence. Output only the sentence.' 'make a button that improves my prompts'
             $ui.StatusText.Foreground = $bc.ConvertFromString('#4ADE80')
             $ui.StatusText.Text = "Connection OK! Sample: $res"
         } catch {
@@ -2533,13 +2587,13 @@ $($script:SharedDarkStyles)
             }
         }
         $temp = 0.35
-        if (-not [double]::TryParse($ui.TempBox.Text.Trim(), [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$temp) -or $temp -lt 0.0 -or $temp -gt 1.5) {
-            $ui.WarnText.Text = 'Temperature must be between 0.0 and 1.5.'
+        if (-not [double]::TryParse($ui.TempBox.Text.Trim().Replace(',', '.'), [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$temp) -or $temp -lt 0.0 -or $temp -gt 1.5) {
+            $ui.WarnText.Text = 'Creativity must be between 0 and 1.5.'
             $ui.WarnBanner.Visibility = 'Visible'; return
         }
         $maxTok = 4096
         if (-not [int]::TryParse($ui.MaxTokBox.Text.Trim(), [ref]$maxTok) -or $maxTok -lt 256 -or $maxTok -gt 16384) {
-            $ui.WarnText.Text = 'Max output tokens must be between 256 and 16384.'
+            $ui.WarnText.Text = 'Longest answer must be between 256 and 16384 tokens.'
             $ui.WarnBanner.Visibility = 'Visible'; return
         }
 
@@ -2547,7 +2601,7 @@ $($script:SharedDarkStyles)
         foreach ($em in @($script:Config.models)) {
             if ($ui.ExistingId -and $em.id -eq $ui.ExistingId) { continue }
             if ($em.provider.ToLowerInvariant() -eq $provId.ToLowerInvariant() -and $em.modelName.ToLowerInvariant() -eq $mName.ToLowerInvariant()) {
-                $ui.WarnText.Text = "This model is already saved under $($meta.Short) ($mName). Select it from Active Model or update it in Settings."
+                $ui.WarnText.Text = "This model is already saved under $($meta.Short) ($mName). Choose it from the model list, or edit it in Settings."
                 $ui.WarnBanner.Visibility = 'Visible'; return
             }
         }
@@ -2814,6 +2868,12 @@ $($script:SharedDarkStyles)
     Update-SuggestionPanel
 }
 
+# Asks before something is removed that Undo cannot bring back
+function Confirm-Loss {
+    param($Owner, [string]$Question)
+    return ([System.Windows.MessageBox]::Show($Owner, $Question, 'Master Prompter', 'YesNo', 'Warning', 'No') -eq 'Yes')
+}
+
 # -------- MODAL 3: Manage Categories --------
 function Open-ManageCategoriesModal {
     [xml]$xaml = @"
@@ -2837,7 +2897,7 @@ $($script:SharedDarkStyles)
         </StackPanel>
         <ListBox x:Name="CatList" Grid.Row="1" Background="#1D1F25" Foreground="#ECEEF2" BorderBrush="#32353D" BorderThickness="1" Padding="4"/>
         <StackPanel Grid.Row="2" Orientation="Horizontal" Margin="0,12,0,0" HorizontalAlignment="Right">
-            <Button x:Name="ResetBtn" Content="Reset Starters" Style="{StaticResource GhostBtn}" Margin="0,0,8,0"/>
+            <Button x:Name="ResetBtn" Content="Reset starters" Style="{StaticResource GhostBtn}" Margin="0,0,8,0"/>
             <Button x:Name="DeleteBtn" Content="Delete" Style="{StaticResource DangerBtn}" Margin="0,0,8,0"/>
             <Button x:Name="EditBtn" Content="Edit" Style="{StaticResource GhostBtn}" Margin="0,0,8,0"/>
             <Button x:Name="NewBtn" Content="+ New" Style="{StaticResource PrimaryBtn}"/>
@@ -2891,6 +2951,7 @@ $($script:SharedDarkStyles)
             [System.Windows.Forms.MessageBox]::Show("Starter categories cannot be deleted (you can edit them or reset starters).", 'Master Prompter') | Out-Null
             return
         }
+        if (-not (Confirm-Loss $script:ManageCatUI.Window "Delete the category '$($c.name)'?")) { return }
         $script:CategoriesData.categories = @(@($script:CategoriesData.categories) | Where-Object { $_.id -ne $cid })
         Save-Categories
         if ($script:Config.activeCategoryId -eq $cid) {
@@ -2902,6 +2963,7 @@ $($script:SharedDarkStyles)
         Update-SuggestionPanel
     })
     $script:ManageCatUI.ResetBtn.Add_Click({
+        if (-not (Confirm-Loss $script:ManageCatUI.Window 'Reset the starter categories? Your changes to them will be lost. Your own categories stay.')) { return }
         $defaults = Get-DefaultCategoriesData
         $customs = @(@($script:CategoriesData.categories) | Where-Object { -not $_.isStarter })
         $script:CategoriesData.categories = @($defaults.categories) + $customs
@@ -2915,7 +2977,7 @@ $($script:SharedDarkStyles)
     $script:ManageCatUI = $null
 }
 
-# -------- MODAL 4: Manage Saved Models (Settings gear) --------
+# -------- Theme and colors --------
 function Get-PartColor {
     param([string]$Name, [string]$Kind)
     $brush = $script:Window.FindName($Name).GetValue($script:PartProperties[$Kind])
@@ -2984,13 +3046,16 @@ function Select-Part {
     Show-PickerColor (Get-PartColor $Name $Kind)
 }
 
+function Get-ActiveTheme { if ($script:Config.customColorsOn) { 'Custom' } else { $script:Config.theme } }
+
 function Sync-ThemeButtons {
-    $active = if ($script:Config.customColorsOn) { 'Custom' } else { $script:Config.theme }
-    foreach ($button in $script:ThemeUI.Presets.Children) {
+    $active = Get-ActiveTheme
+    foreach ($button in @($script:ThemeUI.DarkThemes.Children) + @($script:ThemeUI.LightThemes.Children) + $script:ThemeUI.Custom) {
         $isActive = $button.Tag -eq $active
         $button.Content = if ($isActive) { "✓ $($button.Tag)" } else { $button.Tag }
         $button.FontWeight = if ($isActive) { 'Bold' } else { 'Normal' }
     }
+    $script:ThemeUI.CustomPanel.Visibility = if ($active -eq 'Custom') { 'Visible' } else { 'Collapsed' }
 }
 
 # The smallest part under the pointer. Works for disabled buttons too.
@@ -3013,7 +3078,7 @@ function Set-PickMode {
     $script:PickMode = $On
     $script:PickOutline.Visibility = 'Collapsed'
     [System.Windows.Input.Mouse]::OverrideCursor = if ($On) { [System.Windows.Input.Cursors]::Cross } else { $null }
-    if ($script:ThemeUI) { $script:ThemeUI.Pick.Content = if ($On) { 'Now click a part of the window (Esc cancels)' } else { 'Click a part to color it' } }
+    if ($script:ThemeUI) { $script:ThemeUI.Pick.Content = if ($On) { 'Now click any part of Master Prompter (Esc cancels)' } else { 'Click a part of the window' } }
 }
 
 function Open-ThemeWindow {
@@ -3033,17 +3098,23 @@ $($script:SharedDarkStyles)
         </Style>
     </Window.Resources>
     <StackPanel Margin="18,12,18,16">
-        <TextBlock Text="Theme" FontSize="15" FontWeight="SemiBold" Foreground="#FFFFFF" Margin="0,0,0,6"/>
-        <WrapPanel x:Name="Presets"/>
-        <TextBlock Text="Custom colors" FontSize="15" FontWeight="SemiBold" Foreground="#FFFFFF" Margin="0,12,0,6"/>
+        <TextBlock Text="Dark themes" FontSize="14" FontWeight="SemiBold" Foreground="#FFFFFF" Margin="0,0,0,6"/>
+        <UniformGrid x:Name="DarkThemes" Columns="4"/>
+        <TextBlock Text="Light themes" FontSize="14" FontWeight="SemiBold" Foreground="#FFFFFF" Margin="0,6,0,6"/>
+        <UniformGrid x:Name="LightThemes" Columns="4"/>
+        <TextBlock Text="Your own colors" FontSize="14" FontWeight="SemiBold" Foreground="#FFFFFF" Margin="0,6,0,2"/>
+        <TextBlock Text="Starts from the theme above. Choose Custom to change single parts." Foreground="#8E939E" FontSize="12" Margin="0,0,0,6"/>
+        <Button x:Name="Custom" Tag="Custom" Style="{StaticResource GhostBtn}" HorizontalAlignment="Left" MinWidth="96"/>
+        <StackPanel x:Name="CustomPanel">
+        <TextBlock Text="1. What do you want to color?" FontWeight="SemiBold" Margin="0,14,0,6"/>
         <Button x:Name="Pick" Style="{StaticResource PrimaryBtn}"/>
-        <TextBlock Text="Or choose it here" Style="{StaticResource Label}"/>
-        <ComboBox x:Name="PartList" Style="{StaticResource DarkCombo}" AutomationProperties.Name="Part to color"/>
-        <StackPanel Orientation="Horizontal" Margin="0,10,0,10">
+        <ComboBox x:Name="PartList" Style="{StaticResource DarkCombo}" Margin="0,6,0,0" AutomationProperties.Name="Part to color" ToolTip="Or choose the part from this list"/>
+        <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
             <RadioButton x:Name="Background" Content="Background"/>
             <RadioButton x:Name="Text" Content="Text"/>
             <RadioButton x:Name="Border" Content="Border"/>
         </StackPanel>
+        <TextBlock Text="2. Pick a color. It is saved right away." FontWeight="SemiBold" Margin="0,14,0,8"/>
         <Grid>
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="Auto"/>
@@ -3069,10 +3140,11 @@ $($script:SharedDarkStyles)
                     <TextBox x:Name="Green" Style="{StaticResource Input}" Margin="0,0,5,0" AutomationProperties.Name="Green"/>
                     <TextBox x:Name="Blue" Style="{StaticResource Input}" AutomationProperties.Name="Blue"/>
                 </UniformGrid>
-                <Button x:Name="ResetPart" Content="Reset this color" Style="{StaticResource GhostBtn}" Margin="0,14,0,0"/>
-                <Button x:Name="ResetAll" Content="Reset all custom colors" Style="{StaticResource GhostBtn}" Margin="0,6,0,0"/>
+                <Button x:Name="ResetPart" Content="Undo this color" Style="{StaticResource GhostBtn}" Margin="0,14,0,0"/>
+                <Button x:Name="ResetAll" Content="Remove all my colors" Style="{StaticResource GhostBtn}" Margin="0,6,0,0"/>
             </StackPanel>
         </Grid>
+        </StackPanel>
     </StackPanel>
 </Window>
 "@
@@ -3080,33 +3152,26 @@ $($script:SharedDarkStyles)
     $sw.Owner = $script:Window
     if ($script:WpfAppIcon) { $sw.Icon = $script:WpfAppIcon }
     $ui = @{ Window = $sw; Part = ''; Kind = ''; Hue = 0.0; Sat = 0.0; Updating = $false }
-    foreach ($name in 'Presets', 'Pick', 'PartList', 'Background', 'Text', 'Border', 'Wheel', 'WheelImage', 'Marker', 'Bright', 'Swatch', 'Hex', 'Red', 'Green', 'Blue', 'ResetPart', 'ResetAll') {
+    foreach ($name in 'DarkThemes', 'LightThemes', 'Custom', 'CustomPanel', 'Pick', 'PartList', 'Background', 'Text', 'Border', 'Wheel', 'WheelImage', 'Marker', 'Bright', 'Swatch', 'Hex', 'Red', 'Green', 'Blue', 'ResetPart', 'ResetAll') {
         $ui[$name] = $sw.FindName($name)
     }
     $script:ThemeUI = $ui
     $ui.WheelImage.Source = [System.Windows.Media.Imaging.BitmapSource]::Create(
         360, 360, 192, 192, [System.Windows.Media.PixelFormats]::Bgra32, $null, [MasterPrompterNative.Win32]::ColorWheel(360), 1440)
 
-    foreach ($name in @($script:Themes.Keys) + 'Custom') {
+    foreach ($name in $script:Themes.Keys) {
+        $colors = $script:Themes[$name]
         $button = New-Object System.Windows.Controls.Button
         $button.Tag = $name
         $button.Style = $sw.FindResource('GhostBtn')
         $button.Margin = New-Object System.Windows.Thickness(0, 0, 6, 6)
-        if ($name -ne 'Custom') {
-            $colors = $script:Themes[$name]
-            $button.Background = New-Brush $colors[0]; $button.Foreground = New-Brush $colors[4]; $button.BorderBrush = New-Brush $colors[7]
-        }
-        $button.Add_Click({
-            param($s, $e)
-            $script:Config.customColorsOn = ($s.Tag -eq 'Custom')
-            if ($s.Tag -ne 'Custom') { $script:Config.theme = $s.Tag }
-            Update-Theme
-            Save-Config
-            Sync-ThemeButtons
-            Select-Part $script:ThemeUI.Part $script:ThemeUI.Kind
-        })
-        $ui.Presets.Children.Add($button) | Out-Null
+        $button.Padding = New-Object System.Windows.Thickness(2, 7, 2, 7)
+        $button.Background = New-Brush $colors[0]; $button.Foreground = New-Brush $colors[4]; $button.BorderBrush = New-Brush $colors[7]
+        $button.Add_Click({ param($s, $e); Use-Theme $s.Tag })
+        $list = if (Test-LightTheme $name) { $ui.LightThemes } else { $ui.DarkThemes }
+        $list.Children.Add($button) | Out-Null
     }
+    $ui.Custom.Add_Click({ Use-Theme 'Custom' })
     foreach ($part in $script:Parts.Values) { $ui.PartList.Items.Add($part.Label) | Out-Null }
 
     $ui.Pick.Add_Click({ Set-PickMode (-not $script:PickMode) })
@@ -3164,6 +3229,7 @@ $($script:SharedDarkStyles)
         Select-Part $ui.Part $ui.Kind
     })
     $ui.ResetAll.Add_Click({
+        if (-not (Confirm-Loss $script:ThemeUI.Window 'Remove all your own colors?')) { return }
         $script:Config.customColors.Clear()
         $script:Config.customColorsOn = $false
         Update-Theme
@@ -3183,20 +3249,47 @@ $($script:SharedDarkStyles)
     $right = $script:Window.Left + $script:Window.ActualWidth
     $sw.WindowStartupLocation = 'Manual'
     $sw.Left = if ($right + 430 -le $area.Right) { $right } else { [math]::Max($area.Left, $script:Window.Left - 430) }
-    $sw.Top = [math]::Max($area.Top, [math]::Min($script:Window.Top, $area.Bottom - 580))
+    $sw.Top = [math]::Max($area.Top, [math]::Min($script:Window.Top, $area.Bottom - 720))
     $sw.Show()
+}
+
+function Use-Theme {
+    param([string]$Name)
+    $script:Config.customColorsOn = ($Name -eq 'Custom')
+    if ($Name -ne 'Custom') { $script:Config.theme = $Name }
+    Update-Theme
+    Save-Config
+    if ($script:ThemeUI) {
+        Set-PickMode $false
+        Sync-ThemeButtons
+        Select-Part $script:ThemeUI.Part $script:ThemeUI.Kind
+    }
+}
+
+function Add-MenuItem {
+    param($Menu, [string]$Text, [scriptblock]$Action, [bool]$Checked = $false)
+    $item = New-Object System.Windows.Controls.MenuItem
+    $item.Header = $Text
+    $item.IsChecked = $Checked
+    if ($Action) { $item.Add_Click($Action) }
+    $Menu.Items.Add($item) | Out-Null
+    return $item
 }
 
 function Open-SettingsMenu {
     $menu = New-Object System.Windows.Controls.ContextMenu
-    $models = New-Object System.Windows.Controls.MenuItem
-    $models.Header = 'Models and API keys...'
-    $models.Add_Click({ Open-ManageModelsModal })
-    $theme = New-Object System.Windows.Controls.MenuItem
-    $theme.Header = 'Theme and colors...'
-    $theme.Add_Click({ Open-ThemeWindow })
-    $menu.Items.Add($models) | Out-Null
-    $menu.Items.Add($theme) | Out-Null
+    Add-MenuItem $menu 'Models and API keys...' { Open-ManageModelsModal } | Out-Null
+    Add-MenuItem $menu 'Categories...' { Open-ManageCategoriesModal } | Out-Null
+    $menu.Items.Add((New-Object System.Windows.Controls.Separator)) | Out-Null
+    $themes = Add-MenuItem $menu 'Theme'
+    foreach ($name in @($script:Themes.Keys) + 'Custom') {
+        Add-MenuItem $themes $name { param($s, $e); Use-Theme ([string]$s.Header); if ($s.Header -eq 'Custom') { Open-ThemeWindow } } ($name -eq (Get-ActiveTheme)) | Out-Null
+    }
+    Add-MenuItem $menu 'Theme and colors...' { Open-ThemeWindow } | Out-Null
+    $menu.Items.Add((New-Object System.Windows.Controls.Separator)) | Out-Null
+    Add-MenuItem $menu 'Keep on top of other windows' { Switch-Pin } ([bool]$script:Config.pinned) | Out-Null
+    Add-MenuItem $menu 'Show suggestions (Assist)' { Switch-Assist } $script:AssistVisible | Out-Null
+    Add-MenuItem $menu 'Snow' { Switch-Snow } $script:SnowEnabled | Out-Null
     $menu.PlacementTarget = $script:ManageModelsBtn
     $menu.Placement = 'Bottom'
     $menu.IsOpen = $true
@@ -3249,11 +3342,12 @@ function Show-TaskbarQuestion {
     if ($answer -eq 'Yes') { Request-TaskbarPin }
 }
 
+# -------- MODAL 4: Models and API keys --------
 function Open-ManageModelsModal {
     [xml]$xaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Saved Models &amp; Settings" Width="490" Height="420"
+        Title="Models and API Keys" Width="490" Height="420"
         WindowStartupLocation="CenterOwner" ResizeMode="NoResize"
         Background="#16171B" Foreground="#ECEEF2" Topmost="True" FontFamily="Segoe UI">
     <Window.Resources>
@@ -3266,15 +3360,15 @@ $($script:SharedDarkStyles)
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
         <StackPanel Grid.Row="0" Margin="0,0,0,10">
-            <TextBlock Text="Saved Models" FontSize="17" FontWeight="SemiBold" Foreground="#FFFFFF"/>
-            <TextBlock Text="Each model keeps its own encrypted API key, temperature, and token limit." Foreground="#8E939E" FontSize="12" Margin="0,2,0,0"/>
+            <TextBlock Text="Models and API keys" FontSize="17" FontWeight="SemiBold" Foreground="#FFFFFF"/>
+            <TextBlock Text="● marks the model in use. Select one to edit or remove it." Foreground="#8E939E" FontSize="12" Margin="0,2,0,0"/>
         </StackPanel>
         <ListBox x:Name="ModelList" Grid.Row="1" Background="#1D1F25" Foreground="#ECEEF2" BorderBrush="#32353D" BorderThickness="1" Padding="4"/>
         <StackPanel Grid.Row="2" Orientation="Horizontal" Margin="0,12,0,0" HorizontalAlignment="Right">
-            <Button x:Name="OpenFolderBtn" Content="Open Folder" Style="{StaticResource GhostBtn}" Margin="0,0,8,0"/>
+            <Button x:Name="OpenFolderBtn" Content="Open app folder" Style="{StaticResource GhostBtn}" Margin="0,0,8,0"/>
             <Button x:Name="DeleteBtn" Content="Remove" Style="{StaticResource DangerBtn}" Margin="0,0,8,0"/>
-            <Button x:Name="EditBtn" Content="Update Key / Defaults" Style="{StaticResource GhostBtn}" Margin="0,0,8,0"/>
-            <Button x:Name="AddBtn" Content="+ New Model" Style="{StaticResource PrimaryBtn}"/>
+            <Button x:Name="EditBtn" Content="Edit" Style="{StaticResource GhostBtn}" Margin="0,0,8,0"/>
+            <Button x:Name="AddBtn" Content="+ Add model" Style="{StaticResource PrimaryBtn}"/>
         </StackPanel>
     </Grid>
 </Window>
@@ -3296,7 +3390,7 @@ $($script:SharedDarkStyles)
         foreach ($m in @($script:Config.models)) {
             $li = New-Object System.Windows.Controls.ListBoxItem
             $activeMark = if ($m.id -eq $script:Config.activeModelId) { '● ' } else { '   ' }
-            $li.Content = "$activeMark$($m.displayName)  —  temp $($m.settings.temperature), max $($m.settings.maxOutputTokens)"
+            $li.Content = "$activeMark$($m.displayName)"
             $li.Tag = [string]$m.id
             $li.Padding = New-Object System.Windows.Thickness(8, 6, 8, 6)
             $ui.ModelList.Items.Add($li) | Out-Null
@@ -3320,6 +3414,7 @@ $($script:SharedDarkStyles)
         $sel = $script:ManageModelsUI.ModelList.SelectedItem
         if (-not $sel) { return }
         $mid = [string]$sel.Tag
+        if (-not (Confirm-Loss $script:ManageModelsUI.Window 'Remove this model and its saved API key?')) { return }
         $script:Config.models = @(@($script:Config.models) | Where-Object { $_.id -ne $mid })
         if ($script:Config.activeModelId -eq $mid) {
             $script:Config.activeModelId = if (@($script:Config.models).Count -gt 0) { $script:Config.models[0].id } else { $null }
@@ -3914,10 +4009,10 @@ $script:NotifyIcon.Text = 'Master Prompter (Ctrl+Alt+P)'
 $script:NotifyIcon.Visible = $true
 
 $trayMenu = New-Object System.Windows.Forms.ContextMenuStrip
-$miToggle = $trayMenu.Items.Add('Show / Hide Composer (Ctrl+Alt+P)')
-$miModels = $trayMenu.Items.Add('Manage Saved Models...')
-$miCats = $trayMenu.Items.Add('Manage Categories...')
-$miTheme = $trayMenu.Items.Add('Theme and Colors...')
+$miToggle = $trayMenu.Items.Add('Show or hide (Ctrl+Alt+P)')
+$miModels = $trayMenu.Items.Add('Models and API keys...')
+$miCats = $trayMenu.Items.Add('Categories...')
+$miTheme = $trayMenu.Items.Add('Theme and colors...')
 $miTheme.Add_Click({ Open-ThemeWindow })
 $trayMenu.Items.Add('-') | Out-Null
 $miExit = $trayMenu.Items.Add('Exit')
@@ -3979,7 +4074,7 @@ $script:ModelCombo.Add_SelectionChanged({
         Save-Config
         $am = Get-ActiveModel
         if ($am) {
-            Set-Status -Text "Active: $($am.displayName) (temp $($am.settings.temperature))" -Tone 'default' -ResetAfterMs 1800
+            Set-Status -Text "Active: $($am.displayName) " -Tone 'default' -ResetAfterMs 1800
         }
         Sync-ActionButtonUI
     }
@@ -4063,7 +4158,7 @@ $script:Window.Add_SizeChanged({
     if ($script:SnowEnabled) { Update-SnowClip }
 })
 
-$script:SnowToggleBtn.Add_Click({
+function Switch-Snow {
     $script:SnowEnabled = -not $script:SnowEnabled
     $script:Config.snowEnabled = $script:SnowEnabled
     Save-Config
@@ -4073,13 +4168,17 @@ $script:SnowToggleBtn.Add_Click({
     } else {
         Set-Status -Text 'Snow off' -Tone 'default' -ResetAfterMs 1200
     }
-})
+}
+$script:SnowToggleBtn.Add_Click({ Switch-Snow })
 
 # The window grows for the Assist panel, so the text keeps its space
 function Switch-Assist {
     $script:AssistVisible = -not $script:AssistVisible
     $change = if ($script:AssistVisible) { 94 } else { -94 }
     $script:Window.Height = [math]::Max($script:Window.MinHeight, $script:Window.Height + $change)
+    # Near the bottom of the screen the window moves up, so its buttons stay visible
+    $area = Get-ScreenArea
+    $script:Window.Top = [math]::Max($area.Top, [math]::Min($script:Window.Top, $area.Bottom - $script:Window.Height))
     $script:Config.window.height = [math]::Round($script:Window.Height, 0)
     $script:Config.assistVisible = $script:AssistVisible
     Save-Config
@@ -4124,7 +4223,8 @@ $script:EdgeTab.Add_PreviewMouseLeftButtonUp({
 })
 $script:ReanalyzeBtn.Add_Click({ Update-SuggestionPanel; Set-Status -Text 'Intent updated' -Tone 'ok' -ResetAfterMs 1200 })
 
-$script:PinBtn.Add_Click({ $script:Config.pinned = -not [bool]$script:Config.pinned; Sync-PinUI; Save-Config })
+function Switch-Pin { $script:Config.pinned = -not [bool]$script:Config.pinned; Sync-PinUI; Save-Config }
+$script:PinBtn.Add_Click({ Switch-Pin })
 $script:NewModelBtn.Add_Click({ Open-ModelModal | Out-Null })
 $script:ManageModelsBtn.Add_Click({ Open-SettingsMenu })
 
@@ -4208,6 +4308,8 @@ $script:PollTimer.Add_Tick({
         }
 
         if ($errMsg) {
+            # Nothing changed, so there is nothing to undo
+            if ($script:EnhanceMode -notlike 'external-*' -and $script:UndoStack.Count -gt 0) { $script:UndoStack.Pop() | Out-Null; Sync-ActionButtonUI }
             Set-Status -Text $errMsg -Tone 'error' -ResetAfterMs 5500
         } elseif ($enhanced) {
             $script:PromptBox.Text = $enhanced
@@ -4245,12 +4347,13 @@ $script:Window.Add_SourceInitialized({
         }
         return [IntPtr]::Zero
     })
-    [MasterPrompterNative.Win32]::RegisterHotKey(
+    $registered = [MasterPrompterNative.Win32]::RegisterHotKey(
         $script:MainHwnd,
         $script:HotKeyId,
         ([MasterPrompterNative.Win32]::MOD_CONTROL -bor [MasterPrompterNative.Win32]::MOD_ALT -bor [MasterPrompterNative.Win32]::MOD_NOREPEAT),
         [MasterPrompterNative.Win32]::VK_P
-    ) | Out-Null
+    )
+    if (-not $registered -and -not $script:BootWarning) { $script:BootWarning = 'Ctrl+Alt+P is used by another program, so it will not work here.' }
 })
 
 $script:Window.Add_Loaded({
@@ -4262,6 +4365,7 @@ $script:Window.Add_Loaded({
     Update-SuggestionPanel
     Sync-SnowUI
     $script:PromptBox.Focus() | Out-Null
+    $script:Started = $true
     if ($script:BootWarning) {
         Set-Status -Text $script:BootWarning -Tone 'warn' -ResetAfterMs 4200
     }

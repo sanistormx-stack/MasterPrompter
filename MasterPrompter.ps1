@@ -3180,6 +3180,8 @@ function Read-TextBox {
     $editable = if ($hasValue) { -not $valuePattern.Current.IsReadOnly } else { $hasText }
     $ranges = @(if ($hasText) { $textPattern.GetSelection() })
     $all = if (-not $editable) { '' } elseif ($hasText) { $textPattern.DocumentRange.GetText($limit) } else { $valuePattern.Current.Value }
+    # Chrome reports the label or placeholder of an empty box as its text, but leaves the value blank
+    if ($hasValue -and $Element.Current.FrameworkId -eq 'Chrome' -and [string]::IsNullOrWhiteSpace($valuePattern.Current.Value)) { $all = '' }
     return [pscustomobject]@{
         Editable    = $editable
         TextPattern = if ($hasText) { $textPattern } else { $null }

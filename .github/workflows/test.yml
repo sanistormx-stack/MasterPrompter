@@ -43,13 +43,3 @@ jobs:
       - name: Start the exe and answer its taskbar question
         shell: cmd
         run: powershell -NoProfile -STA -ExecutionPolicy Bypass -File tests\Test-Exe.ps1
-      - name: Temporary pin diagnosis
-        shell: powershell
-        run: |
-          $ErrorActionPreference = 'Continue'
-          $k = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModel\LimitedAccessFeatures\com.microsoft.windows.taskbar.pin'
-          Write-Host "DIAG laf key exists=$(Test-Path $k) $((Get-ItemProperty $k -ErrorAction SilentlyContinue | Out-String) -replace '\s+',' ')"
-          Write-Host "DIAG explorer=$(@(Get-Process explorer -ErrorAction SilentlyContinue).Count) admin=$(([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrators'))"
-          $s = Add-Type -Name Shell -Namespace Diag -PassThru -MemberDefinition '[DllImport("shell32.dll", CharSet=CharSet.Unicode)] public static extern int SetCurrentProcessExplicitAppUserModelID(string id);'
-          Write-Host "DIAG setid $($s::SetCurrentProcessExplicitAppUserModelID('MasterPrompter.App'))"
-          try { $m = [Windows.UI.Shell.TaskbarManager, Windows.UI.Shell, ContentType = WindowsRuntime]::GetDefault(); Write-Host "DIAG with id: null=$($null -eq $m) allowed=$($m.IsPinningAllowed)" } catch { Write-Host "DIAG with id: $($_.Exception.GetBaseException().Message)" }
